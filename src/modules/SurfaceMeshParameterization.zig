@@ -141,9 +141,8 @@ pub const ParameterizationData = struct {
         pd.sample_color.valuePtr(point).* = .{ 0.5 + 0.5 * random.float(f32), 0.5 + 0.5 * random.float(f32), 0.5 + 0.5 * random.float(f32) };
     }
 
-    fn snapSampleToVertex(pd: *ParameterizationData, sample: u32, vertex_position: SurfaceMesh.VertexData(Vec3f)) !void {
+    fn getVertexFromSurfacePoint(pd: *ParameterizationData, sp: SurfacePoint) SurfaceMesh.Vertex {
         var snapped_to: SurfaceMesh.Vertex = undefined;
-        const sp = pd.sample_surface_point.valuePtr(sample);
         switch (sp.type) {
             .vertex => |v| {
                 snapped_to = pd.surface_mesh.vertex(v);
@@ -187,6 +186,12 @@ pub const ParameterizationData = struct {
                 }
             },
         }
+        return snapped_to;
+    }
+
+    fn snapSampleToVertex(pd: *ParameterizationData, sample: u32, vertex_position: SurfaceMesh.VertexData(Vec3f)) !void {
+        const sp = pd.sample_surface_point.valuePtr(sample);
+        const snapped_to = getVertexFromSurfacePoint(pd, sp.*);
         const snapped_to_index = snapped_to.index;
         if (pd.vertex_sample.get(snapped_to_index)) |_| {
             pd.samples.?.removePoint(sample); // remove this sample as it is snapped to a vertex that already has a sample
@@ -196,6 +201,19 @@ pub const ParameterizationData = struct {
             pd.sample_position.valuePtr(sample).* = vertex_position.value(snapped_to);
             pd.samplesID_per_vertex.valuePtr(.{ .index = snapped_to.index }).* = @intCast(sample);
         }
+    }
+    fn snapSampleToSurfacePoint(pd: *ParameterizationData, sample: u32, sp: SurfacePoint, vertex_position: SurfaceMesh.VertexData(Vec3f)) !?SurfaceMesh.Vertex {
+        const snapped_to = getVertexFromSurfacePoint(pd, sp);
+        const snapped_to_index = snapped_to.index;
+        if (pd.vertex_sample.get(snapped_to_index)) |_| {
+            return null;
+        } else {
+            try pd.vertex_sample.put(pd.app_ctx.allocator, snapped_to_index, {});
+            pd.sample_surface_point.valuePtr(sample).* = .{ .surface_mesh = pd.surface_mesh, .type = .{ .vertex = pd.surface_mesh.dart(snapped_to) } };
+            pd.sample_position.valuePtr(sample).* = vertex_position.value(snapped_to);
+            pd.samplesID_per_vertex.valuePtr(.{ .index = snapped_to.index }).* = @intCast(sample);
+        }
+        return snapped_to;
     }
 
     fn generateSamples(
@@ -895,6 +913,8 @@ hovered_cell_ibo: IBO = undefined,
 selecting: bool = false,
 selection_radius: f32 = 0.005,
 point_sphere_shader_parameters: PointSphere.Parameters = undefined,
+dragged_sample: ?u32 = null,
+original_vertex_sample_dragged: ?SurfaceMesh.Vertex = null,
 
 /// Modules are default-constructed in AppContext init function, and then initialized in AppContext wireUp function.
 pub fn init(smp: *SurfaceMeshParameterization, app_ctx: *AppContext) !void {
@@ -1044,6 +1064,7 @@ pub fn sdlEvent(m: *Module, event: *const c.SDL_Event) bool {
     const sm = smp.app_ctx.selected_model.surface_mesh;
     const view = &smp.app_ctx.view;
     const pd: *ParameterizationData = smp.surface_meshes_data.getPtr(sm).?;
+    const info = sm_store.surfaceMeshInfo(sm);
 
     return switch (event.type) {
         c.SDL_EVENT_MOUSE_MOTION => blk: {
@@ -1057,6 +1078,23 @@ pub fn sdlEvent(m: *Module, event: *const c.SDL_Event) bool {
                         std.debug.print("Failed to fill selecting cell IBO: {}\n", .{err});
                         break :blk false;
                     };
+                    if (smp.dragged_sample) |dragged_sample| {
+                        const sp: SurfacePoint = .{ .surface_mesh = sm, .type = .{ .vertex = sm.dart(cell_index) } };
+                        if (info.std_datas.vertex_position) |vertex_position| {
+                            const already_existing_cell = pd.snapSampleToSurfacePoint(dragged_sample, sp, vertex_position) catch |err| {
+                                std.debug.print("Failed to snap dragged sample to hovered vertex: {}\n", .{err});
+                                break :blk false;
+                            };
+                            if (already_existing_cell) |existing_cell| {
+                                _ = pd.vertex_sample.remove(smp.original_vertex_sample_dragged.?.index);
+                                pd.samplesID_per_vertex.valuePtr(smp.original_vertex_sample_dragged.?).* = -1;
+                                smp.original_vertex_sample_dragged = existing_cell;
+                            }
+                            pd.app_ctx.point_cloud_store.pointCloudConnectivityUpdated(pd.samples.?);
+                            pd.app_ctx.point_cloud_store.pointCloudDataUpdated(pd.samples.?, Vec3f, pd.sample_position);
+                            pd.app_ctx.point_cloud_store.pointCloudDataUpdated(pd.samples.?, Vec3f, pd.sample_color);
+                        }
+                    }
                 } else {
                     smp.hovered_cell_ibo.fillFromIndexSlice(&.{}, &.{});
                 }
@@ -1069,7 +1107,7 @@ pub fn sdlEvent(m: *Module, event: *const c.SDL_Event) bool {
 
         c.SDL_EVENT_KEY_DOWN => blk: {
             switch (event.key.key) {
-                c.SDLK_D => {
+                c.SDLK_P => {
                     smp.selecting = true;
                     smp.app_ctx.view.requestRedraw();
                     break :blk true;
@@ -1080,7 +1118,7 @@ pub fn sdlEvent(m: *Module, event: *const c.SDL_Event) bool {
         },
         c.SDL_EVENT_KEY_UP => blk: {
             switch (event.key.key) {
-                c.SDLK_D => {
+                c.SDLK_P => {
                     smp.selecting = false;
                     smp.app_ctx.view.requestRedraw();
                     break :blk true;
@@ -1091,24 +1129,29 @@ pub fn sdlEvent(m: *Module, event: *const c.SDL_Event) bool {
         },
 
         c.SDL_EVENT_MOUSE_BUTTON_DOWN => blk: {
-            const info = sm_store.surfaceMeshInfo(sm);
             if (!smp.selecting) break :blk false;
             if (pd.samples) |samples| {
                 if (smp.hovered_cell) |hovered_cell| {
                     if (info.std_datas.vertex_position) |vertex_position| {
+                        const sp: SurfacePoint = .{ .surface_mesh = sm, .type = .{ .vertex = sm.dart(hovered_cell) } };
+                        const vertexFromSurfacePoint = pd.getVertexFromSurfacePoint(sp);
+                        if (pd.vertex_sample.get(vertexFromSurfacePoint.index)) |_| {
+                            smp.dragged_sample = @intCast(pd.samplesID_per_vertex.value(vertexFromSurfacePoint));
+                            smp.original_vertex_sample_dragged = vertexFromSurfacePoint;
+                            break :blk true;
+                        }
                         const p = samples.addPoint() catch |err| {
                             std.debug.print("Failed to add sample point: {}\n", .{err});
                             break :blk false;
                         };
-                        const sp: SurfacePoint = .{ .surface_mesh = sm, .type = .{ .vertex = sm.dart(hovered_cell) } };
                         pd.sample_surface_point.valuePtr(p).* = sp;
-                        pd.samplesID_per_vertex.valuePtr(smp.hovered_cell.?).* = -1;
                         pd.snapSampleToVertex(p, vertex_position) catch |err| {
                             std.debug.print("Failed to snap sample point to vertex: {}\n", .{err});
                         };
                         pd.assignRandomColorsToSample(p, smp.app_ctx.rng.random()) catch |err| {
                             std.debug.print("Failed to assign random color to sample point: {}\n", .{err});
                         };
+
                         pd.app_ctx.point_cloud_store.pointCloudConnectivityUpdated(pd.samples.?);
                         pd.app_ctx.point_cloud_store.pointCloudDataUpdated(pd.samples.?, Vec3f, pd.sample_position);
                         pd.app_ctx.point_cloud_store.pointCloudDataUpdated(pd.samples.?, Vec3f, pd.sample_color);
@@ -1117,6 +1160,16 @@ pub fn sdlEvent(m: *Module, event: *const c.SDL_Event) bool {
                 }
             }
             break :blk true;
+        },
+        c.SDL_EVENT_MOUSE_BUTTON_UP => blk: {
+            if (!smp.selecting) break :blk false;
+            if (smp.dragged_sample) |_| {
+                smp.dragged_sample = null;
+                smp.original_vertex_sample_dragged = null;
+                smp.app_ctx.view.requestRedraw();
+                break :blk true;
+            }
+            break :blk false;
         },
         c.SDL_EVENT_MOUSE_WHEEL => blk: {
             if (!smp.selecting) break :blk false;
