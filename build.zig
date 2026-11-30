@@ -17,7 +17,14 @@ fn addIncludePathsToTranslateC(translate_c: *const Translator, lib: *std.Build.S
 }
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    const host = b.graph.host.result;
+    // The bundled Eigen headers compile with the baseline x86-64 CPU on Windows.
+    const target = b.standardTargetOptions(.{
+        .default_target = if (host.os.tag == .windows and host.cpu.arch == .x86_64)
+            .{ .cpu_model = .baseline }
+        else
+            .{},
+    });
     const optimize = b.standardOptimizeOption(.{});
 
     // EXE MODULE
