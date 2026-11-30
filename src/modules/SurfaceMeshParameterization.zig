@@ -198,7 +198,7 @@ pub const ParameterizationData = struct {
         }
     }
 
-    fn generateSamples(
+    pub fn generateSamples(
         pd: *ParameterizationData,
         sm_bvh: *bvh.TrianglesBVH,
         vertex_position: SurfaceMesh.VertexData(Vec3f),
@@ -281,12 +281,20 @@ pub const ParameterizationData = struct {
         pd.app_ctx.view.requestRedraw();
     }
 
-    fn connectSamples(
+    pub fn connectSamples(
         pd: *ParameterizationData,
         edge_length: SurfaceMesh.EdgeData(f32),
+        corner_angle: SurfaceMesh.CornerData(f32),
     ) !void {
         if (pd.samples == null) {
             return error.SamplesNotGenerated;
+        }
+
+        if (pd.it_ctx == null) {
+            var ctx = try intrinsic_triangulation.ITContext.init(pd.app_ctx.allocator, pd.app_ctx.io, pd.app_ctx.rng.random(), pd.surface_mesh, edge_length, corner_angle);
+            errdefer ctx.deinit();
+            try ctx.flipToDelaunay();
+            pd.it_ctx = ctx;
         }
 
         // create or clear the samples SurfaceMesh and its associated data
@@ -459,6 +467,8 @@ pub const ParameterizationData = struct {
 
         try pd.samples_surface_mesh.?.initCells(.vertex); // should be a no-op as the vertices have been set, and no boundary face has been added
         try pd.samples_surface_mesh.?.initCells(.edge);
+        // Cleanup may visit every edge even if connectivity or a later path fails.
+        pd.ssm_edge_path.data.fill(.empty);
         try pd.samples_surface_mesh.?.initCells(.face);
 
         if (builtin.mode == .debug) {
@@ -526,7 +536,7 @@ pub const ParameterizationData = struct {
         zgp_log.info("Samples SurfaceMesh computed in : {d:.3}ms", .{elapsed / std.time.ns_per_ms});
     }
 
-    fn parameterizeSamplePatches(
+    pub fn parameterizeSamplePatches(
         pd: *ParameterizationData,
     ) !void {
         if (pd.samples_surface_mesh == null) {
@@ -623,6 +633,7 @@ pub const ParameterizationData = struct {
             {
                 var dart_it = pd.samples_surface_mesh.?.vertexDartIterator(pd.samples_surface_mesh.?.dart(ssm_v));
                 while (dart_it.next()) |d| {
+                    if (pd.samples_surface_mesh.?.isBoundaryDart(d)) continue;
                     const d1 = pd.samples_surface_mesh.?.phi1(d);
                     const edge_path = pd.ssm_edge_path.value(pd.samples_surface_mesh.?.edge(d1));
                     for (edge_path.items) |dart| {
@@ -647,6 +658,7 @@ pub const ParameterizationData = struct {
                 var problematic = false;
                 var origin_dart_it = pd.surface_mesh.vertexDartIterator(pd.surface_mesh.dart(origin_v));
                 while (origin_dart_it.next()) |d| {
+                    if (pd.surface_mesh.isBoundaryDart(d)) continue;
                     const f = pd.surface_mesh.face(d);
                     if (!patch_faces_visited.isMarked(f)) {
                         patch_faces_visited.mark(f);
@@ -667,7 +679,9 @@ pub const ParameterizationData = struct {
                         if (patch_boundary_edge_indices.contains(pd.surface_mesh.edge(d).index)) {
                             continue; // do not cross a patch boundary edge
                         }
-                        const nf = pd.surface_mesh.face(pd.surface_mesh.phi2(d));
+                        const opposite = pd.surface_mesh.phi2(d);
+                        if (pd.surface_mesh.isBoundaryDart(opposite)) continue;
+                        const nf = pd.surface_mesh.face(opposite);
                         if (!patch_faces_visited.isMarked(nf)) {
                             patch_faces_visited.mark(nf);
                             try patch_faces.append(pd.app_ctx.allocator, nf);
@@ -1209,25 +1223,7 @@ pub fn rightPanel(m: *Module) void {
             c.ImGui_BeginDisabled(true);
         }
         if (c.ImGui_ButtonEx("Connect samples", c.ImVec2{ .x = c.ImGui_GetContentRegionAvail().x, .y = 0.0 })) {
-            // if needed, initialize the intrinsic triangulation context and flip edges to make it Delaunay
-            // WARNING: strong hypothesis that the underlying SurfaceMesh is not modified between successive calls
-            // otherwise, the intrinsic triangulation should be re-initialized and the Delaunay flip should be performed again
-            if (pd.it_ctx == null) {
-                pd.it_ctx = intrinsic_triangulation.ITContext.init(
-                    smp.app_ctx.allocator,
-                    smp.app_ctx.io,
-                    smp.app_ctx.rng.random(),
-                    sm,
-                    info.std_datas.edge_length.?,
-                    info.std_datas.corner_angle.?,
-                ) catch null;
-                if (pd.it_ctx) |*it_ctx| {
-                    it_ctx.flipToDelaunay() catch |err| {
-                        std.debug.print("Error during intrinsic triangulation Delaunay flip: {}\n", .{err});
-                    };
-                }
-            }
-            pd.connectSamples(info.std_datas.edge_length.?) catch |err| {
+            pd.connectSamples(info.std_datas.edge_length.?, info.std_datas.corner_angle.?) catch |err| {
                 std.debug.print("Error during samples connectivity computation: {}\n", .{err});
             };
         }

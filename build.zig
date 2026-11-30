@@ -168,6 +168,18 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
 
+    const textured_mod = b.createModule(.{
+        .root_source_file = b.path("src/textured.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    textured_mod.addImport("c", c_mod);
+    textured_mod.addImport("gl", gl_bindings);
+    textured_mod.addImport("zstbi", zstbi_dep.module("root"));
+    const textured = b.addInstallArtifact(b.addExecutable(.{ .name = "zgp-textured", .root_module = textured_mod }), .{});
+    b.getInstallStep().dependOn(&textured.step);
+    b.step("textured", "Build the automatic textured mesh viewer").dependOn(&textured.step);
+
     // RUN CMD
 
     const run_cmd = b.addRunArtifact(exe);
