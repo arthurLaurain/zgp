@@ -216,6 +216,17 @@ pub const ParameterizationData = struct {
         return snapped_to;
     }
 
+    fn removeSample(pd: *ParameterizationData, sample: u32) !void {
+        const sp = pd.sample_surface_point.value(sample);
+        const snapped_to = getVertexFromSurfacePoint(pd, sp);
+        const snapped_to_index = snapped_to.index;
+        if (pd.vertex_sample.get(snapped_to_index)) |_| {
+            _ = pd.vertex_sample.remove(snapped_to_index);
+            pd.samplesID_per_vertex.valuePtr(.{ .index = snapped_to.index }).* = -1;
+        }
+        pd.samples.?.removePoint(sample);
+    }
+
     fn generateSamples(
         pd: *ParameterizationData,
         sm_bvh: *bvh.TrianglesBVH,
@@ -306,7 +317,6 @@ pub const ParameterizationData = struct {
         if (pd.samples == null) {
             return error.SamplesNotGenerated;
         }
-
         // create or clear the samples SurfaceMesh and its associated data
         if (pd.samples_surface_mesh) |ssm| {
             var edge_path_it = pd.ssm_edge_path.data.iterator();
@@ -320,9 +330,12 @@ pub const ParameterizationData = struct {
             pd.samples_surface_mesh = try pd.app_ctx.surface_mesh_store.createSurfaceMesh(ssm_name);
             const info = pd.app_ctx.surface_mesh_store.surfaceMeshInfo(pd.samples_surface_mesh.?);
             pd.ssm_vertex_position = info.std_datas.vertex_position.?; // the SurfaceMesh has just been created, its std datas are available
-            pd.ssm_vertex_sample = try pd.samples_surface_mesh.?.addData(.vertex, PointCloud.Point, "sample");
-            pd.ssm_edge_path = try pd.samples_surface_mesh.?.addData(.edge, std.ArrayList(SurfaceMesh.Dart), "edge_path");
-            pd.ref_direction_per_sample = try pd.samples_surface_mesh.?.addData(.vertex, Vec3f, "dir_ref_tile");
+            const maybe_ssm_vertex_sample = try pd.samples_surface_mesh.?.getOrAddData(.vertex, PointCloud.Point, "sample");
+            pd.ssm_vertex_sample = maybe_ssm_vertex_sample.@"0";
+            const maybe_ssm_edge_path = try pd.samples_surface_mesh.?.getOrAddData(.edge, std.ArrayList(SurfaceMesh.Dart), "edge_path");
+            pd.ssm_edge_path = maybe_ssm_edge_path.@"0";
+            const maybe_ssm_ref_direction = try pd.samples_surface_mesh.?.getOrAddData(.vertex, Vec3f, "dir_ref_tile");
+            pd.ref_direction_per_sample = maybe_ssm_ref_direction.@"0";
             pd.app_ctx.surface_mesh_store.setSurfaceMeshStdData(pd.samples_surface_mesh.?, .{ .vertex_position = pd.ssm_vertex_position });
         }
 
@@ -386,6 +399,7 @@ pub const ParameterizationData = struct {
             // declare connectivity and position update after the samples SurfaceMesh has been built
             pd.app_ctx.surface_mesh_store.surfaceMeshConnectivityUpdated(pd.samples_surface_mesh.?);
             pd.app_ctx.surface_mesh_store.surfaceMeshDataUpdated(pd.samples_surface_mesh.?, .vertex, Vec3f, pd.ssm_vertex_position);
+            pd.app_ctx.view.requestRedraw();
         }
         // the following data is used to reconstruct the adjacency between faces after they have been created
         var ssm_darts_of_vertex = try pd.samples_surface_mesh.?.addData(.vertex, std.ArrayList(SurfaceMesh.Dart), "darts_of_vertex");
@@ -537,8 +551,6 @@ pub const ParameterizationData = struct {
             const ref_direction = vec.normalized(edge_direction);
             pd.ref_direction_per_sample.valuePtr(ssm_vertex).* = ref_direction;
         }
-        pd.app_ctx.view.requestRedraw();
-
         pd.app_ctx.surface_mesh_store.surfaceMeshCellSetUpdated(pd.surface_mesh, .edge, shortest_paths_set);
         const elapsed: f64 = @floatFromInt(std.Io.Timestamp.untilNow(t, pd.app_ctx.io, .real).nanoseconds);
         zgp_log.info("Samples SurfaceMesh computed in : {d:.3}ms", .{elapsed / std.time.ns_per_ms});
@@ -902,6 +914,7 @@ module: Module = .{
         .surfaceMeshConnectivityUpdated = surfaceMeshConnectivityUpdated,
         .surfaceMeshStdDataChanged = surfaceMeshStdDataChanged,
         .pointCloudDestroyed = pointCloudDestroyed,
+        .selectedModelChanged = selectedModelChanged,
         .draw = draw,
         .sdlEvent = sdlEvent,
         .rightPanel = rightPanel,
@@ -1007,10 +1020,16 @@ pub fn surfaceMeshConnectivityUpdated(m: *Module, surface_mesh: *SurfaceMesh) vo
 /// Update FieldGeneratorData when standard data of SurfaceMesh changes.
 pub fn surfaceMeshStdDataChanged(
     m: *Module,
-    _: *SurfaceMesh,
+    surface_mesh: *SurfaceMesh,
     std_data: SurfaceMeshStdData,
 ) void {
     const smp: *SurfaceMeshParameterization = @alignCast(@fieldParentPtr("module", m));
+    const selected_surface_mesh = switch (smp.app_ctx.selected_model) {
+        .surface_mesh => |selected| selected,
+        else => return,
+    };
+    if (selected_surface_mesh != surface_mesh) return;
+
     switch (std_data) {
         .vertex_position => |maybe_vertex_position| {
             if (maybe_vertex_position) |vertex_position| {
@@ -1021,6 +1040,22 @@ pub fn surfaceMeshStdDataChanged(
             }
         },
         else => return,
+    }
+}
+
+pub fn selectedModelChanged(m: *Module) void {
+    const smp: *SurfaceMeshParameterization = @alignCast(@fieldParentPtr("module", m));
+    switch (smp.app_ctx.selected_model) {
+        .surface_mesh => |surface_mesh| {
+            const vertex_position = smp.app_ctx.surface_mesh_store.surfaceMeshInfo(surface_mesh).std_datas.vertex_position;
+            if (vertex_position) |data| {
+                const position_vbo = smp.app_ctx.surface_mesh_store.dataVBO(.vertex, Vec3f, data);
+                smp.point_sphere_shader_parameters.setVertexAttribArray(.position, position_vbo, 0, 0);
+            } else {
+                smp.point_sphere_shader_parameters.unsetVertexAttribArray(.position);
+            }
+        },
+        else => smp.point_sphere_shader_parameters.unsetVertexAttribArray(.position),
     }
 }
 
@@ -1133,11 +1168,26 @@ pub fn sdlEvent(m: *Module, event: *const c.SDL_Event) bool {
             if (pd.samples) |samples| {
                 if (smp.hovered_cell) |hovered_cell| {
                     if (info.std_datas.vertex_position) |vertex_position| {
+                        const modState = c.SDL_GetModState();
+                        const action: SelectionAction = if (modState & c.SDL_KMOD_SHIFT != 0) .remove else .add;
+
                         const sp: SurfacePoint = .{ .surface_mesh = sm, .type = .{ .vertex = sm.dart(hovered_cell) } };
                         const vertexFromSurfacePoint = pd.getVertexFromSurfacePoint(sp);
                         if (pd.vertex_sample.get(vertexFromSurfacePoint.index)) |_| {
-                            smp.dragged_sample = @intCast(pd.samplesID_per_vertex.value(vertexFromSurfacePoint));
-                            smp.original_vertex_sample_dragged = vertexFromSurfacePoint;
+                            const sample: u32 = @intCast(pd.samplesID_per_vertex.value(vertexFromSurfacePoint));
+                            if (action == .remove) {
+                                pd.removeSample(sample) catch |err| {
+                                    std.debug.print("Failed to remove sample point: {}\n", .{err});
+                                    break :blk false;
+                                };
+                                pd.app_ctx.point_cloud_store.pointCloudConnectivityUpdated(pd.samples.?);
+                                pd.app_ctx.point_cloud_store.pointCloudDataUpdated(pd.samples.?, Vec3f, pd.sample_position);
+                                pd.app_ctx.point_cloud_store.pointCloudDataUpdated(pd.samples.?, Vec3f, pd.sample_color);
+                                smp.app_ctx.view.requestRedraw();
+                            } else {
+                                smp.dragged_sample = sample;
+                                smp.original_vertex_sample_dragged = vertexFromSurfacePoint;
+                            }
                             break :blk true;
                         }
                         const p = samples.addPoint() catch |err| {
