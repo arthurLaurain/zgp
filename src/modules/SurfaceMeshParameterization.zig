@@ -45,7 +45,7 @@ pub const ParameterizationData = struct {
     surface_mesh: *SurfaceMesh,
 
     // IT context of the underlying SurfaceMesh
-    // the Delaunay intrinsic triangulation is used to compute geodesic distances & tangent space shortest paths lifting
+    // The Delaunay intrinsic triangulation supplies tangent-space paths for patch UVs.
     it_ctx: ?intrinsic_triangulation.ITContext = null,
 
     // samples are SurfacePoints that lie on the underlying SurfaceMesh (snapped to vertices, for now)
@@ -57,7 +57,7 @@ pub const ParameterizationData = struct {
 
     vertex_sample: std.AutoHashMapUnmanaged(u32, void) = .empty, // for each underlying SurfaceMesh vertex, whether it has a sample snapped to it
     // the samples SurfaceMesh is a triangulation of the samples
-    // it is computed as the dual of the discrete geodesic Voronoi diagram of the samples, computed on the Delaunay intrinsic triangulation of the underlying SurfaceMesh
+    // it is computed as the dual of the discrete geodesic Voronoi diagram of the samples, computed on the edge graph of the underlying SurfaceMesh
     // each vertex of the samples SurfaceMesh corresponds to a sample
     // each edge of the samples SurfaceMesh is associated with a shortest edge path on the underlying SurfaceMesh
     samples_surface_mesh: ?*SurfaceMesh = null,
@@ -74,6 +74,7 @@ pub const ParameterizationData = struct {
     // no matter which dart of the face is used to reach it (initialized in parameterizeSamplePatches)
     triangle_dart: SurfaceMesh.FaceData(SurfaceMesh.Dart) = undefined,
 
+    samples_connected: bool = false,
     uv_computed: bool = false,
 
     // we keep track of sampleID of samples for each underlying surfacemesh vertices to make easier later field computations
@@ -205,6 +206,8 @@ pub const ParameterizationData = struct {
         face_normal: SurfaceMesh.FaceData(Vec3f),
         poisson_radius: f32,
     ) !void {
+        pd.samples_connected = false;
+        pd.uv_computed = false;
         if (pd.samples) |samples| {
             samples.clearRetainingCapacity();
         } else {
@@ -242,7 +245,7 @@ pub const ParameterizationData = struct {
 
         // snap samples to vertices
         // set of vertices that already have a sample snapped to them, to avoid snapping multiple samples to the same vertex
-        pd.vertex_sample = .empty;
+        pd.vertex_sample.clearRetainingCapacity();
         // var connectivity_updated = false;
         var point_it = pd.samples.?.pointIterator();
         while (point_it.next()) |sample| {
@@ -290,6 +293,19 @@ pub const ParameterizationData = struct {
             return error.SamplesNotGenerated;
         }
 
+        pd.samples_connected = false;
+        pd.uv_computed = false;
+        if (pd.samples.?.nbPoints() < 4) return error.TooFewSamples;
+        var input_faces = pd.surface_mesh.faceIterator();
+        while (input_faces.next()) |face| {
+            if (pd.surface_mesh.codegree(face) != 3) return error.ExpectedTriangleMesh;
+        }
+        var metric_edges = pd.surface_mesh.edgeIterator();
+        while (metric_edges.next()) |e| {
+            const length = edge_length.value(e);
+            if (!(length > 0) or !std.math.isFinite(length)) return error.InvalidEdgeLengths;
+        }
+
         if (pd.it_ctx == null) {
             var ctx = try intrinsic_triangulation.ITContext.init(pd.app_ctx.allocator, pd.app_ctx.io, pd.app_ctx.rng.random(), pd.surface_mesh, edge_length, corner_angle);
             errdefer ctx.deinit();
@@ -318,12 +334,10 @@ pub const ParameterizationData = struct {
 
         const t = std.Io.Timestamp.now(pd.app_ctx.io, .real);
 
-        // each sample corresponds to a vertex in the underlying SurfaceMesh (samples have been snapped to vertices)
-        // these vertices are used as the source vertices of a multi-source Dijkstra algorithm
-        // that is performed on the intrinsic triangulation
-
-        var it_source_vertices: std.ArrayList(SurfaceMesh.Vertex) = try .initCapacity(pd.app_ctx.allocator, pd.samples.?.nbPoints());
-        defer it_source_vertices.deinit(pd.app_ctx.allocator);
+        // Partition the original edge graph, so every dual edge can follow its own
+        // contact arc back to the seeds on the mesh used by the patch flood fill.
+        var source_vertices: std.ArrayList(SurfaceMesh.Vertex) = try .initCapacity(pd.app_ctx.allocator, pd.samples.?.nbPoints());
+        defer source_vertices.deinit(pd.app_ctx.allocator);
 
         // maps each source vertex of the underlying SurfaceMesh (represented by its index) back to its corresponding sample
         var source_vertex_sample: std.AutoArrayHashMapUnmanaged(u32, PointCloud.Point) = .empty;
@@ -332,189 +346,100 @@ pub const ParameterizationData = struct {
         var point_it = pd.samples.?.pointIterator();
         while (point_it.next()) |sample| {
             const sp = pd.sample_surface_point.value(sample);
-            if (sp.type == .vertex) { // all samples are snapped to vertices, so this is always true
-                const it_v = pd.surface_mesh.vertex(sp.type.vertex);
-                try it_source_vertices.append(pd.app_ctx.allocator, it_v);
-                try source_vertex_sample.put(pd.app_ctx.allocator, it_v.index, sample);
-            } else unreachable; // all samples are snapped to vertices, so this should never happen
+            if (sp.type != .vertex) return error.SampleNotSnappedToVertex;
+            const v = pd.surface_mesh.vertex(sp.type.vertex);
+            if (source_vertex_sample.contains(v.index)) return error.DuplicateSeedVertex;
+            try source_vertices.append(pd.app_ctx.allocator, v);
+            try source_vertex_sample.put(pd.app_ctx.allocator, v.index, sample);
         }
 
-        // compute the closest source vertex and distance to it for each vertex in the intrinsic triangulation
-        var it_closest_source_distance = try pd.it_ctx.?.intrinsic_surface_mesh.addData(.vertex, f32, "it_closest_source_distance");
-        defer pd.it_ctx.?.intrinsic_surface_mesh.removeData(it_closest_source_distance);
-        var it_closest_source_vertex = try pd.it_ctx.?.intrinsic_surface_mesh.addData(.vertex, ?SurfaceMesh.Vertex, "it_closest_source_vertex");
-        defer pd.it_ctx.?.intrinsic_surface_mesh.removeData(it_closest_source_vertex);
-        try distance.multiSourceDijkstraDistancesAndSources(
-            pd.app_ctx.allocator,
-            pd.it_ctx.?.intrinsic_surface_mesh,
-            it_source_vertices.items,
-            pd.it_ctx.?.intrinsic_edge_length,
-            &it_closest_source_distance,
-            &it_closest_source_vertex,
-        );
-
-        // for inspection purposes only,
-        // copy back the closest source distance and corresponding sample color in the underlying SurfaceMesh
-        var vertex_distance, _ = try pd.surface_mesh.getOrAddData(.vertex, f32, "closest_source_distance");
-        var vertex_color, _ = try pd.surface_mesh.getOrAddData(.vertex, Vec3f, "closest_sample_color");
-        var it_v_it = pd.it_ctx.?.intrinsic_surface_mesh.vertexIterator();
-        while (it_v_it.next()) |v| {
-            vertex_distance.valuePtr(v).* = it_closest_source_distance.value(v);
-            // if the closest source vertex of it_v is not defined, it means it was not reachable from any source vertex
-            if (it_closest_source_vertex.value(v)) |sv| {
-                const sample = source_vertex_sample.get(sv.index).?; // get the sample corresponding to the closest source vertex
-                vertex_color.valuePtr(v).* = pd.sample_color.value(sample);
-            } else {
-                std.debug.print("Vertex {d} is not reachable from any source vertex\n", .{v.index});
-            }
-        }
-        pd.app_ctx.surface_mesh_store.surfaceMeshDataUpdated(pd.surface_mesh, .vertex, f32, vertex_distance);
-        pd.app_ctx.surface_mesh_store.surfaceMeshDataUpdated(pd.surface_mesh, .vertex, Vec3f, vertex_color);
-
+        // Voronoi labels, graph distances, and shortest-path tree on the input mesh.
+        var closest_source_distance, _ = try pd.surface_mesh.getOrAddData(.vertex, f32, "closest_source_distance");
+        var closest_source_vertex = try pd.surface_mesh.addData(.vertex, ?SurfaceMesh.Vertex, "closest_source_vertex");
+        defer pd.surface_mesh.removeData(closest_source_vertex);
+        var predecessor = try pd.surface_mesh.addData(.vertex, ?SurfaceMesh.Dart, "__voronoi_predecessor");
+        defer pd.surface_mesh.removeData(predecessor);
         // build the samples SurfaceMesh as the dual of the partition of the underlying SurfaceMesh induced by the computed closest source vertices
         defer {
             // declare connectivity and position update after the samples SurfaceMesh has been built
             pd.app_ctx.surface_mesh_store.surfaceMeshConnectivityUpdated(pd.samples_surface_mesh.?);
             pd.app_ctx.surface_mesh_store.surfaceMeshDataUpdated(pd.samples_surface_mesh.?, .vertex, Vec3f, pd.ssm_vertex_position);
         }
-        // the following data is used to reconstruct the adjacency between faces after they have been created
-        var ssm_darts_of_vertex = try pd.samples_surface_mesh.?.addData(.vertex, std.ArrayList(SurfaceMesh.Dart), "darts_of_vertex");
-        defer pd.samples_surface_mesh.?.removeData(ssm_darts_of_vertex);
-        var darts_array_lists_arena = std.heap.ArenaAllocator.init(pd.app_ctx.allocator);
-        defer darts_array_lists_arena.deinit();
-        // this data is used to map each sample to the index of its corresponding vertex in the samples SurfaceMesh
-        var sample_ssm_vertex = try pd.samples.?.addData(SurfaceMesh.Vertex, "sample_ssm_vertex_index");
-        defer pd.samples.?.removeData(sample_ssm_vertex);
-        // create a vertex in the samples SurfaceMesh for each sample
-        point_it.reset();
-        while (point_it.next()) |sample| {
-            const sp = pd.sample_surface_point.value(sample);
-            if (sp.type == .vertex) { // all samples are snapped to vertices, so this is always true
-                const vertex = try pd.samples_surface_mesh.?.addCell(.vertex); // get a new vertex
-                pd.ssm_vertex_position.valuePtr(vertex).* = pd.sample_position.value(sample); // copy the position of the sample to the new vertex
-                pd.ssm_vertex_sample.valuePtr(vertex).* = sample; // map the new vertex to the sample
-                sample_ssm_vertex.valuePtr(sample).* = vertex; // map the sample to the new vertex
-                ssm_darts_of_vertex.valuePtr(vertex).* = try .initCapacity(darts_array_lists_arena.allocator(), 8);
-            } else unreachable; // all samples are snapped to vertices, so this should never happen
-        }
-        // create a face in the samples SurfaceMesh for each face in the intrinsic triangulation that has 3 different closest source vertices
-        // TODO:
-        // - enumerate the edges of the encountered faces (i.e. pairs of samples)
-        // - detect edges that are shared by more than 2 faces -> this usually corresponds to pinched edges in the samples SurfaceMesh due to a lack of samples in thin tubular regions of the underlying SurfaceMesh
-        // - try to find a relevant place to add a new sample and start the process again
-        var it_f_it = pd.it_ctx.?.intrinsic_surface_mesh.faceIterator();
-        while (it_f_it.next()) |f| {
-            const d = pd.it_ctx.?.intrinsic_surface_mesh.dart(f);
-            const fv0 = pd.it_ctx.?.intrinsic_surface_mesh.vertex(d);
-            const fv1 = pd.it_ctx.?.intrinsic_surface_mesh.vertex(pd.it_ctx.?.intrinsic_surface_mesh.phi1(d));
-            const fv2 = pd.it_ctx.?.intrinsic_surface_mesh.vertex(pd.it_ctx.?.intrinsic_surface_mesh.phi_1(d));
-            const sv0 = it_closest_source_vertex.value(fv0);
-            const sv1 = it_closest_source_vertex.value(fv1);
-            const sv2 = it_closest_source_vertex.value(fv2);
-            if (sv0 != null and sv1 != null and sv2 != null) {
-                const s0 = source_vertex_sample.get(sv0.?.index).?; // these vertices are source vertices, so they must have a corresponding sample
-                const s1 = source_vertex_sample.get(sv1.?.index).?;
-                const s2 = source_vertex_sample.get(sv2.?.index).?;
-                if (s0 != s1 and s1 != s2 and s2 != s0) {
-                    const s0_ssm_vertex = sample_ssm_vertex.value(s0); // get the vertices in the samples SurfaceMesh corresponding to the samples
-                    const s1_ssm_vertex = sample_ssm_vertex.value(s1);
-                    const s2_ssm_vertex = sample_ssm_vertex.value(s2);
-                    const face = try pd.samples_surface_mesh.?.addUnboundedFace(3); // create a new triangle face in the samples SurfaceMesh
-                    const d0 = face;
-                    const d1 = pd.samples_surface_mesh.?.phi1(d0);
-                    const d2 = pd.samples_surface_mesh.?.phi1(d1);
-                    // index the darts of the new face with the corresponding vertices in the samples SurfaceMesh
-                    pd.samples_surface_mesh.?.setDartCell(d0, s0_ssm_vertex);
-                    pd.samples_surface_mesh.?.setDartCell(d1, s1_ssm_vertex);
-                    pd.samples_surface_mesh.?.setDartCell(d2, s2_ssm_vertex);
-                    // register the new darts in the darts_of_vertex data of the vertices of the samples SurfaceMesh (used to reconstruct phi2)
-                    try ssm_darts_of_vertex.valuePtr(s0_ssm_vertex).append(darts_array_lists_arena.allocator(), d0);
-                    try ssm_darts_of_vertex.valuePtr(s1_ssm_vertex).append(darts_array_lists_arena.allocator(), d1);
-                    try ssm_darts_of_vertex.valuePtr(s2_ssm_vertex).append(darts_array_lists_arena.allocator(), d2);
-                }
-            }
-        }
-        // reconstruct the adjacency between faces in the samples SurfaceMesh
-        var nb_boundary_edges: u32 = 0;
-        var ssm_dart_it = pd.samples_surface_mesh.?.dartIterator();
-        while (ssm_dart_it.next()) |d| {
-            if (pd.samples_surface_mesh.?.phi2(d) == d) {
-                const vertex = pd.samples_surface_mesh.?.vertex(d);
-                const next_vertex = pd.samples_surface_mesh.?.vertex(pd.samples_surface_mesh.?.phi1(d));
-                const next_vertex_darts = ssm_darts_of_vertex.value(next_vertex);
-                const opposite_dart = for (next_vertex_darts.items) |d2| {
-                    if (pd.samples_surface_mesh.?.vertex(pd.samples_surface_mesh.?.phi1(d2)).index == vertex.index) {
-                        break d2;
-                    }
-                } else null;
-                if (opposite_dart) |d2| {
-                    if (pd.samples_surface_mesh.?.phi2(d2) != d2) {
-                        zgp_log.err("Dart {} is already phi2-linked", .{d2});
-                        pd.samples_surface_mesh.?.clearRetainingCapacity();
-                        return error.InvalidSamplesSurfaceMesh;
-                    }
-                    pd.samples_surface_mesh.?.phi2Sew(d, d2);
-                } else {
-                    nb_boundary_edges += 1;
-                }
-            }
-        }
-        if (nb_boundary_edges > 0) { // should not happen
-            zgp_log.info("found {d} boundary edges", .{nb_boundary_edges});
-            const nb_boundary_faces = try pd.samples_surface_mesh.?.close();
-            zgp_log.info("closed {d} boundary faces", .{nb_boundary_faces});
-        }
-
-        try pd.samples_surface_mesh.?.initCells(.vertex); // should be a no-op as the vertices have been set, and no boundary face has been added
-        try pd.samples_surface_mesh.?.initCells(.edge);
-        // Cleanup may visit every edge even if connectivity or a later path fails.
-        pd.ssm_edge_path.data.fill(.empty);
-        try pd.samples_surface_mesh.?.initCells(.face);
-
-        if (builtin.mode == .debug) {
-            const ok = try pd.samples_surface_mesh.?.checkIntegrity();
-            if (!ok) {
-                zgp_log.err("Samples SurfaceMesh integrity check failed", .{});
-                return error.InvalidSamplesSurfaceMesh;
-            }
-        }
-
-        // for each edge of the samples SurfaceMesh, compute the corresponding shortest edge path in the underlying SurfaceMesh
-        const shortest_paths_set = try pd.surface_mesh.getOrAddCellSet(.edge, "shortest_paths");
-        shortest_paths_set.clear();
-        // the edges of the shortest paths are marked in the underlying SurfaceMesh so that we can compute the triangles of the
-        // underlying SurfaceMesh region enclosed by the 3 shortest edge paths of each face of the samples SurfaceMesh
-        var edge_marker: SurfaceMesh.EdgeMarker = try .init(pd.surface_mesh);
-        defer edge_marker.deinit();
-
-        // ShortestEdgePathContext for computation of shortest edge paths in the underlying SurfaceMesh
-        var sep_ctx: distance.ShortestEdgePathContext = try .init(pd.surface_mesh, edge_length);
-        defer sep_ctx.deinit(pd.app_ctx.allocator);
-
-        var ssm_e_it = pd.samples_surface_mesh.?.edgeIterator();
-        while (ssm_e_it.next()) |e| {
-            const d = pd.samples_surface_mesh.?.dart(e);
-            const d1 = pd.samples_surface_mesh.?.phi1(d);
-            const s_start = pd.ssm_vertex_sample.value(pd.samples_surface_mesh.?.vertex(d));
-            const s_end = pd.ssm_vertex_sample.value(pd.samples_surface_mesh.?.vertex(d1));
-            const start_v = pd.surface_mesh.vertex(pd.sample_surface_point.value(s_start).type.vertex);
-            const end_v = pd.surface_mesh.vertex(pd.sample_surface_point.value(s_end).type.vertex);
-            const path = try sep_ctx.shortestEdgePathBetweenVertices(
-                pd.app_ctx.allocator,
-                start_v,
-                end_v,
+        const allocator = pd.app_ctx.allocator;
+        const input_topology = try meshTopology(pd.surface_mesh);
+        const initial_count = source_vertices.items.len;
+        defer if (source_vertices.items.len != initial_count) {
+            pd.app_ctx.point_cloud_store.pointCloudConnectivityUpdated(pd.samples.?);
+            pd.app_ctx.point_cloud_store.pointCloudDataUpdated(pd.samples.?, Vec3f, pd.sample_position);
+            pd.app_ctx.point_cloud_store.pointCloudDataUpdated(pd.samples.?, Vec3f, pd.sample_color);
+        };
+        while (true) {
+            try distance.multiSourceDijkstraTree(
+                allocator,
+                pd.surface_mesh,
+                source_vertices.items,
+                edge_length,
+                &closest_source_distance,
+                &closest_source_vertex,
+                &predecessor,
             );
-            for (path.items) |pathd| {
-                const edge = pd.surface_mesh.edge(pathd);
-                try shortest_paths_set.add(edge);
-                edge_marker.mark(edge);
+            var repair: ?SurfaceMesh.Vertex = null;
+            var vertices = pd.surface_mesh.vertexIterator();
+            while (vertices.next()) |v| {
+                if (closest_source_vertex.value(v) == null) {
+                    repair = v; // Give a previously unseeded component its first source.
+                    break;
+                }
             }
-            pd.ssm_edge_path.valuePtr(e).* = path;
+            if (repair == null) {
+                var repair_owner: ?SurfaceMesh.Vertex = null;
+                pd.buildSampleDual(edge_length, &source_vertex_sample, closest_source_distance, closest_source_vertex, predecessor, input_topology, &repair_owner) catch |err| switch (err) {
+                    error.BoundaryMismatch, error.SeedWithoutIncidentTriangle, error.SplitSeedFan, error.TopologyMismatch => {
+                        if (err == error.BoundaryMismatch) repair = try pd.boundaryRepairVertex(closest_source_distance);
+                        // Split the defective cell at its farthest unseeded vertex.
+                        // A single-vertex cell may instead need a neighbour to split.
+                        var best: f32 = -1;
+                        var local = false;
+                        vertices.reset();
+                        if (repair == null) while (vertices.next()) |v| {
+                            if (source_vertex_sample.contains(v.index)) continue;
+                            const in_cell = repair_owner != null and closest_source_vertex.value(v).?.index == repair_owner.?.index;
+                            if (local and !in_cell) continue;
+                            const d = closest_source_distance.value(v);
+                            if ((!local and in_cell) or d > best) {
+                                local = in_cell;
+                                best = d;
+                                repair = v;
+                            }
+                        };
+                        if (repair == null) return err;
+                    },
+                    else => return err,
+                };
+            }
+            const vertex = repair orelse break;
+            try source_vertices.ensureUnusedCapacity(allocator, 1);
+            try source_vertex_sample.ensureUnusedCapacity(allocator, 1);
+            const sample = try pd.addRepairSample(vertex);
+            source_vertices.appendAssumeCapacity(vertex);
+            source_vertex_sample.putAssumeCapacityNoClobber(vertex.index, sample);
         }
 
+        // Publish the final partition for inspection.
+        var vertex_color, _ = try pd.surface_mesh.getOrAddData(.vertex, Vec3f, "closest_sample_color");
+        var vertex_it = pd.surface_mesh.vertexIterator();
+        while (vertex_it.next()) |v| {
+            const source = closest_source_vertex.value(v).?;
+            const sample = source_vertex_sample.get(source.index).?;
+            vertex_color.valuePtr(v).* = pd.sample_color.value(sample);
+        }
+        pd.app_ctx.surface_mesh_store.surfaceMeshDataUpdated(pd.surface_mesh, .vertex, f32, closest_source_distance);
+        pd.app_ctx.surface_mesh_store.surfaceMeshDataUpdated(pd.surface_mesh, .vertex, Vec3f, vertex_color);
+
+        const ssm = pd.samples_surface_mesh.?;
         var sample_it = pd.samples_surface_mesh.?.vertexIterator();
         const info_sm = pd.app_ctx.surface_mesh_store.surfaceMeshInfo(pd.surface_mesh);
-        pd.normal_per_sample = try pd.samples_surface_mesh.?.addData(.vertex, Vec3f, "sample_normal");
+        pd.normal_per_sample, _ = try ssm.getOrAddData(.vertex, Vec3f, "sample_normal");
 
         while (sample_it.next()) |ssm_vertex| {
             const s = pd.ssm_vertex_sample.value(ssm_vertex);
@@ -531,21 +456,254 @@ pub const ParameterizationData = struct {
         }
         pd.app_ctx.view.requestRedraw();
 
-        pd.app_ctx.surface_mesh_store.surfaceMeshCellSetUpdated(pd.surface_mesh, .edge, shortest_paths_set);
+        pd.app_ctx.surface_mesh_store.surfaceMeshCellSetUpdated(pd.surface_mesh, .edge, pd.surface_mesh.getCellSet(.edge, "shortest_paths").?);
         const elapsed: f64 = @floatFromInt(std.Io.Timestamp.untilNow(t, pd.app_ctx.io, .real).nanoseconds);
+        pd.samples_connected = true;
+        zgp_log.info("Connected {d} input seeds with {d} additional repair seeds", .{ initial_count, source_vertices.items.len - initial_count });
         zgp_log.info("Samples SurfaceMesh computed in : {d:.3}ms", .{elapsed / std.time.ns_per_ms});
+    }
+
+    fn addRepairSample(pd: *ParameterizationData, v: SurfaceMesh.Vertex) !PointCloud.Point {
+        const sm = pd.surface_mesh;
+        const positions = pd.app_ctx.surface_mesh_store.surfaceMeshInfo(sm).std_datas.vertex_position.?;
+        try pd.vertex_sample.ensureUnusedCapacity(pd.app_ctx.allocator, 1);
+        const p = try pd.samples.?.addPoint();
+        pd.sample_surface_point.valuePtr(p).* = .{ .surface_mesh = sm, .type = .{ .vertex = sm.dart(v) } };
+        pd.sample_position.valuePtr(p).* = positions.value(v);
+        try pd.assignRandomColorsToSample(p, pd.app_ctx.rng.random());
+        pd.vertex_sample.putAssumeCapacity(v.index, {});
+        pd.samplesID_per_vertex.valuePtr(v).* = @intCast(p);
+        return p;
+    }
+
+    const Topology = struct { euler: i64, boundaries: u32 };
+
+    fn meshTopology(sm: *SurfaceMesh) !Topology {
+        return .{
+            .euler = @as(i64, sm.nbCells(.vertex)) - sm.nbCells(.edge) + sm.nbCells(.face),
+            .boundaries = try sm.nbBoundaryFaces(),
+        };
+    }
+
+    // When the dual merges or fills boundary loops, refine on an actual boundary.
+    // Prefer the least represented loop so a small hole is not starved by a large one.
+    fn boundaryRepairVertex(pd: *ParameterizationData, distances: SurfaceMesh.VertexData(f32)) !?SurfaceMesh.Vertex {
+        const sm = pd.surface_mesh;
+        var visited = try SurfaceMesh.DartMarker.init(sm);
+        defer visited.deinit();
+        var result: ?SurfaceMesh.Vertex = null;
+        var min_seeds: usize = std.math.maxInt(usize);
+        var darts = sm.dartIterator();
+        while (darts.next()) |d| {
+            if (!sm.isBoundaryDart(d) or visited.isMarked(d)) continue;
+            var count: usize = 0;
+            var candidate: ?SurfaceMesh.Vertex = null;
+            var farthest: f32 = -1;
+            var loop = sm.faceDartIterator(d);
+            while (loop.next()) |bd| {
+                visited.mark(bd);
+                const v = sm.vertex(bd);
+                if (pd.vertex_sample.contains(v.index)) {
+                    count += 1;
+                } else if (distances.value(v) > farthest) {
+                    candidate = v;
+                    farthest = distances.value(v);
+                }
+            }
+            if (candidate != null and count < min_seeds) {
+                result = candidate;
+                min_seeds = count;
+            }
+        }
+        return result;
+    }
+
+    fn buildSampleDual(
+        pd: *ParameterizationData,
+        edge_length: SurfaceMesh.EdgeData(f32),
+        source_vertex_sample: *const std.AutoArrayHashMapUnmanaged(u32, PointCloud.Point),
+        closest_source_distance: SurfaceMesh.VertexData(f32),
+        closest_source_vertex: SurfaceMesh.VertexData(?SurfaceMesh.Vertex),
+        predecessor: SurfaceMesh.VertexData(?SurfaceMesh.Dart),
+        input_topology: Topology,
+        repair_owner: *?SurfaceMesh.Vertex,
+    ) !void {
+        const ssm = pd.samples_surface_mesh.?;
+        errdefer ssm.clearRetainingCapacity();
+        // Each side of a dual triangle starts on a specific crossed mesh edge.
+        var dual_side: std.AutoArrayHashMapUnmanaged(SurfaceMesh.Dart, SurfaceMesh.Dart) = .empty;
+        defer dual_side.deinit(pd.app_ctx.allocator);
+        var crossings: std.AutoHashMapUnmanaged(SurfaceMesh.Dart, SurfaceMesh.Dart) = .empty;
+        defer crossings.deinit(pd.app_ctx.allocator);
+        // this data is used to map each sample to the index of its corresponding vertex in the samples SurfaceMesh
+        var sample_ssm_vertex = try pd.samples.?.addData(SurfaceMesh.Vertex, "sample_ssm_vertex_index");
+        defer pd.samples.?.removeData(sample_ssm_vertex);
+        // create a vertex in the samples SurfaceMesh for each sample
+        var point_it = pd.samples.?.pointIterator();
+        while (point_it.next()) |sample| {
+            const sp = pd.sample_surface_point.value(sample);
+            if (sp.type == .vertex) { // all samples are snapped to vertices, so this is always true
+                const vertex = try pd.samples_surface_mesh.?.addCell(.vertex); // get a new vertex
+                pd.ssm_vertex_position.valuePtr(vertex).* = pd.sample_position.value(sample); // copy the position of the sample to the new vertex
+                pd.ssm_vertex_sample.valuePtr(vertex).* = sample; // map the new vertex to the sample
+                sample_ssm_vertex.valuePtr(sample).* = vertex; // map the sample to the new vertex
+            } else unreachable; // all samples are snapped to vertices, so this should never happen
+        }
+        var represented: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer represented.deinit(pd.app_ctx.allocator);
+        const sm = pd.surface_mesh;
+        var faces = sm.faceIterator();
+        while (faces.next()) |f| {
+            const d = sm.dart(f);
+            const darts = [3]SurfaceMesh.Dart{ d, sm.phi1(d), sm.phi_1(d) };
+            var labels: [3]u32 = undefined;
+            for (darts, 0..) |fd, k| labels[k] = closest_source_vertex.value(sm.vertex(fd)).?.index;
+            if (labels[0] == labels[1] or labels[1] == labels[2] or labels[2] == labels[0]) continue;
+            var side = try ssm.addUnboundedFace(3);
+            for (darts, labels) |fd, label| {
+                const sample = source_vertex_sample.get(label).?;
+                ssm.setDartCell(side, sample_ssm_vertex.value(sample));
+                try represented.put(pd.app_ctx.allocator, sample, {});
+                try dual_side.put(pd.app_ctx.allocator, fd, side);
+                side = ssm.phi1(side);
+            }
+        }
+        if (represented.count() != source_vertex_sample.count()) {
+            var seeds = source_vertex_sample.iterator();
+            while (seeds.next()) |entry| {
+                if (!represented.contains(entry.value_ptr.*)) {
+                    repair_owner.* = .{ .index = entry.key_ptr.* };
+                    return error.SeedWithoutIncidentTriangle;
+                }
+            }
+        }
+
+        var nb_boundary_edges: usize = 0;
+        var sides = dual_side.iterator();
+        while (sides.next()) |entry| {
+            const side = entry.value_ptr.*;
+            if (ssm.phi2(side) != side) continue;
+            var crossed = entry.key_ptr.*;
+            var best = crossed;
+            var best_cost = std.math.inf(f32);
+            while (true) {
+                const cost = closest_source_distance.value(sm.vertex(crossed)) +
+                    edge_length.value(sm.edge(crossed)) +
+                    closest_source_distance.value(sm.vertex(sm.phi1(crossed)));
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best = crossed;
+                }
+                const across = sm.phi2(crossed);
+                if (sm.isBoundaryDart(across)) {
+                    nb_boundary_edges += 1;
+                    break;
+                }
+                if (dual_side.get(across)) |other| {
+                    ssm.phi2Sew(side, other);
+                    try crossings.put(pd.app_ctx.allocator, other, sm.phi2(best));
+                    break;
+                }
+                // A two-region triangle has exactly one other side on this interface.
+                const next = sm.phi1(across);
+                crossed = if (closest_source_vertex.value(sm.vertex(next)).?.index !=
+                    closest_source_vertex.value(sm.vertex(sm.phi1(next))).?.index) next else sm.phi_1(across);
+            }
+            try crossings.put(pd.app_ctx.allocator, side, best);
+        }
+        if (nb_boundary_edges > 0) {
+            _ = try ssm.close();
+        }
+
+        try ssm.initCells(.vertex);
+        try ssm.initCells(.edge);
+        // Cleanup may visit every edge even if connectivity or a later path fails.
+        pd.ssm_edge_path.data.fill(.empty);
+        errdefer {
+            var paths = pd.ssm_edge_path.data.iterator();
+            while (paths.next()) |entry| entry.value_ptr.deinit(pd.app_ctx.allocator);
+        }
+        try ssm.initCells(.face);
+
+        var vertices = ssm.vertexIterator();
+        while (vertices.next()) |v| {
+            var fan = ssm.vertexDartIterator(ssm.dart(v));
+            var count: u32 = 0;
+            while (fan.next() != null) count += 1;
+            if (count != ssm.degree(v)) {
+                const sample = pd.ssm_vertex_sample.value(v);
+                repair_owner.* = sm.vertex(pd.sample_surface_point.value(sample).type.vertex);
+                return error.SplitSeedFan;
+            }
+        }
+        const topology = try meshTopology(ssm);
+        if (topology.boundaries != input_topology.boundaries) return error.BoundaryMismatch;
+        if (topology.euler != input_topology.euler) {
+            // A connected Voronoi cell with a handle or a hole cannot be represented
+            // by one dual vertex. Its monochromatic subcomplex has Euler number < 1.
+            const chi = try pd.app_ctx.allocator.alloc(i64, source_vertex_sample.count());
+            defer pd.app_ctx.allocator.free(chi);
+            @memset(chi, 0);
+            var vi = sm.vertexIterator();
+            while (vi.next()) |v| chi[source_vertex_sample.getIndex(closest_source_vertex.value(v).?.index).?] += 1;
+            var ei = sm.edgeIterator();
+            while (ei.next()) |e| {
+                const d = sm.dart(e);
+                const a = closest_source_vertex.value(sm.vertex(d)).?.index;
+                const b = closest_source_vertex.value(sm.vertex(sm.phi2(d))).?.index;
+                if (a == b) chi[source_vertex_sample.getIndex(a).?] -= 1;
+            }
+            faces.reset();
+            while (faces.next()) |f| {
+                const d = sm.dart(f);
+                const a = closest_source_vertex.value(sm.vertex(d)).?.index;
+                const b = closest_source_vertex.value(sm.vertex(sm.phi1(d))).?.index;
+                const c_label = closest_source_vertex.value(sm.vertex(sm.phi_1(d))).?.index;
+                if (a == b and a == c_label) chi[source_vertex_sample.getIndex(a).?] += 1;
+            }
+            for (chi, source_vertex_sample.keys()) |value, seed| {
+                if (value < 1) {
+                    repair_owner.* = .{ .index = seed };
+                    break;
+                }
+            }
+            return error.TopologyMismatch;
+        }
+        if (builtin.mode == .debug and !try ssm.checkIntegrity()) return error.InvalidSamplesSurfaceMesh;
+
+        const shortest_paths_set = try sm.getOrAddCellSet(.edge, "shortest_paths");
+        shortest_paths_set.clear();
+        errdefer shortest_paths_set.clear();
+        var edges = ssm.edgeIterator();
+        while (edges.next()) |e| {
+            const bridge = crossings.get(ssm.dart(e)).?;
+            const path = pd.ssm_edge_path.valuePtr(e);
+            var v = sm.vertex(bridge);
+            while (predecessor.value(v)) |d| {
+                try path.append(pd.app_ctx.allocator, d);
+                v = sm.vertex(d);
+            }
+            std.mem.reverse(SurfaceMesh.Dart, path.items);
+            try path.append(pd.app_ctx.allocator, bridge);
+            v = sm.vertex(sm.phi1(bridge));
+            while (predecessor.value(v)) |d| {
+                try path.append(pd.app_ctx.allocator, sm.phi2(d));
+                v = sm.vertex(d);
+            }
+            for (path.items) |d| try shortest_paths_set.add(sm.edge(d));
+        }
     }
 
     pub fn parameterizeSamplePatches(
         pd: *ParameterizationData,
     ) !void {
-        if (pd.samples_surface_mesh == null) {
+        if (!pd.samples_connected) {
             return error.SamplesNotConnected;
         }
 
         if (!pd.uv_computed) {
-            pd.triangle_dart = try pd.surface_mesh.addData(.face, SurfaceMesh.Dart, "triangle_dart");
-            pd.triangle_uvs = try pd.surface_mesh.addData(.face, TriangleUVs, "triangle_uvs");
+            pd.triangle_dart, _ = try pd.surface_mesh.getOrAddData(.face, SurfaceMesh.Dart, "triangle_dart");
+            pd.triangle_uvs, _ = try pd.surface_mesh.getOrAddData(.face, TriangleUVs, "triangle_uvs");
         }
 
         const t = std.Io.Timestamp.now(pd.app_ctx.io, .real);
@@ -881,6 +1039,8 @@ pub const ParameterizationData = struct {
         while (edge_path_it.next()) |elem| {
             elem.value_ptr.deinit(pd.app_ctx.allocator);
         }
+        pd.samples_connected = false;
+        pd.uv_computed = false;
         pd.samples_surface_mesh = null;
         pd.ssm_vertex_position = undefined;
         pd.ssm_vertex_sample = undefined;
@@ -1110,6 +1270,9 @@ pub fn sdlEvent(m: *Module, event: *const c.SDL_Event) bool {
             if (pd.samples) |samples| {
                 if (smp.hovered_cell) |hovered_cell| {
                     if (info.std_datas.vertex_position) |vertex_position| {
+                        if (pd.vertex_sample.contains(hovered_cell.index)) break :blk true;
+                        pd.samples_connected = false;
+                        pd.uv_computed = false;
                         const p = samples.addPoint() catch |err| {
                             std.debug.print("Failed to add sample point: {}\n", .{err});
                             break :blk false;
@@ -1242,7 +1405,7 @@ pub fn rightPanel(m: *Module) void {
         c.ImGui_SeparatorText("Sample patches parameterization");
         const disabled =
             pd.samples == null or
-            pd.samples_surface_mesh == null;
+            !pd.samples_connected;
         if (disabled) {
             c.ImGui_BeginDisabled(true);
         }
