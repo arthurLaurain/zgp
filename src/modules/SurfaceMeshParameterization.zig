@@ -320,7 +320,7 @@ pub const ParameterizationData = struct {
         }
 
         if (pd.it_ctx == null) {
-            var ctx = try intrinsic_triangulation.ITContext.init(pd.app_ctx.allocator, pd.app_ctx.io, pd.app_ctx.rng.random(), pd.surface_mesh, edge_length, corner_angle);
+            var ctx = try intrinsic_triangulation.ITContext.init(pd.app_ctx.allocator, pd.app_ctx.rng.random(), pd.surface_mesh, edge_length, corner_angle);
             errdefer ctx.deinit();
             try ctx.flipToDelaunay();
             pd.it_ctx = ctx;
