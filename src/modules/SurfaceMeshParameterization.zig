@@ -536,7 +536,7 @@ pub const ParameterizationData = struct {
 
         var sample_it = pd.samples_surface_mesh.?.vertexIterator();
         const info_sm = pd.app_ctx.surface_mesh_store.surfaceMeshInfo(pd.surface_mesh);
-        pd.normal_per_sample = try pd.samples_surface_mesh.?.addData(.vertex, Vec3f, "sample_normal");
+        pd.normal_per_sample, _ = try pd.samples_surface_mesh.?.getOrAddData(.vertex, Vec3f, "sample_normal");
 
         while (sample_it.next()) |ssm_vertex| {
             const s = pd.ssm_vertex_sample.value(ssm_vertex);
@@ -857,6 +857,7 @@ pub const ParameterizationData = struct {
 
         pd.app_ctx.surface_mesh_store.surfaceMeshCellSetUpdated(pd.surface_mesh, .face, problematic_faces);
         pd.app_ctx.surface_mesh_store.surfaceMeshCellSetUpdated(pd.surface_mesh, .vertex, problematic_vertices);
+        pd.app_ctx.surface_mesh_store.surfaceMeshDataUpdated(pd.surface_mesh, .face, TriangleUVs, pd.triangle_uvs);
         pd.app_ctx.view.requestRedraw();
 
         pd.uv_computed = true;

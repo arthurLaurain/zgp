@@ -125,6 +125,7 @@ module: Module = .{
         .surfaceMeshCreated = surfaceMeshCreated,
         .surfaceMeshDestroyed = surfaceMeshDestroyed,
         .surfaceMeshStdDataChanged = surfaceMeshStdDataChanged,
+        .surfaceMeshDataUpdated = surfaceMeshDataUpdated,
         .surfaceMeshDataUpdatedWithCells = surfaceMeshDataUpdatedWithCells,
         .rightPanel = rightPanel,
         .draw = draw,
@@ -182,6 +183,21 @@ pub fn surfaceMeshStdDataChanged(
             }
         },
         else => return, // Ignore other standard data changes
+    }
+}
+
+/// Part of the Module interface.
+/// Update the SurfaceMeshRendererParameters when the data of the SurfaceMesh is updated.
+pub fn surfaceMeshDataUpdated(
+    m: *Module,
+    surface_mesh: *SurfaceMesh,
+    _: SurfaceMesh.CellType,
+    data_gen: *const DataGen,
+) void {
+    const smpt: *SurfaceMeshProceduralTexturing = @alignCast(@fieldParentPtr("module", m));
+    const tnb_data = smpt.surface_meshes_data.getPtr(surface_mesh) orelse return;
+    if (tnb_data.parameterization_data.triangle_uvs.gen() == data_gen) {
+        tnb_data.procedural_texturing_parameters.face_triangle_uvs = smpt.app_ctx.surface_mesh_store.dataVBO(.face, TriangleUVs, tnb_data.parameterization_data.triangle_uvs);
     }
 }
 
@@ -383,7 +399,7 @@ pub fn rightPanel(m: *Module) void {
                 std.log.debug("Failed to load exemplar texture\n", .{});
             }
             const elapsed: f64 = @floatFromInt(std.Io.Timestamp.untilNow(t, smpt.app_ctx.io, .real).nanoseconds);
-            zgp_log.info("Samples SurfaceMesh computed in : {d:.3}ms", .{elapsed / std.time.ns_per_ms});
+            zgp_log.info("Textures initialized in : {d:.3}ms", .{elapsed / std.time.ns_per_ms});
         }
 
         if (tnb_data.texture_initialized) {
