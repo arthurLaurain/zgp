@@ -85,6 +85,8 @@ pub const ParameterizationData = struct {
     // for each sample, the normal of the underlying SurfaceMesh vertex to which it is snapped
     normal_per_sample: SurfaceMesh.VertexData(Vec3f) = undefined,
 
+    hot_reload_parameterization: bool = true, // whether to recompute the parameterization patches and UV coordinates of the underlying SurfaceMesh triangles whenever a sample is added, removed or moved
+
     pub const TriangleUVs = struct {
         samples: [3]u32, // the index of the 3 samples (i.e. patches) that contain the triangle
         uvs: [3][3]Vec2f, // the UV coordinates of the 3 vertices of the triangle in each of the 3 patches
@@ -1210,6 +1212,14 @@ pub fn sdlEvent(m: *Module, event: *const c.SDL_Event) bool {
                                     std.debug.print("Failed to remove sample point: {}\n", .{err});
                                     break :blk false;
                                 };
+                                if (pd.hot_reload_parameterization) {
+                                    pd.connectSamples(info.std_datas.edge_length.?, info.std_datas.corner_angle.?) catch |err| {
+                                        std.debug.print("Error during samples connectivity computation: {}\n", .{err});
+                                    };
+                                    pd.parameterizeSamplePatches() catch |err| {
+                                        std.debug.print("Error during sample patches parameterization: {}\n", .{err});
+                                    };
+                                }
                                 pd.app_ctx.point_cloud_store.pointCloudConnectivityUpdated(pd.samples.?);
                                 pd.app_ctx.point_cloud_store.pointCloudDataUpdated(pd.samples.?, Vec3f, pd.sample_position);
                                 pd.app_ctx.point_cloud_store.pointCloudDataUpdated(pd.samples.?, Vec3f, pd.sample_color);
@@ -1231,7 +1241,14 @@ pub fn sdlEvent(m: *Module, event: *const c.SDL_Event) bool {
                         pd.assignRandomColorsToSample(p, smp.app_ctx.rng.random()) catch |err| {
                             std.debug.print("Failed to assign random color to sample point: {}\n", .{err});
                         };
-
+                        if (pd.hot_reload_parameterization) {
+                            pd.connectSamples(info.std_datas.edge_length.?, info.std_datas.corner_angle.?) catch |err| {
+                                std.debug.print("Error during samples connectivity computation: {}\n", .{err});
+                            };
+                            pd.parameterizeSamplePatches() catch |err| {
+                                std.debug.print("Error during sample patches parameterization: {}\n", .{err});
+                            };
+                        }
                         pd.app_ctx.point_cloud_store.pointCloudConnectivityUpdated(pd.samples.?);
                         pd.app_ctx.point_cloud_store.pointCloudDataUpdated(pd.samples.?, Vec3f, pd.sample_position);
                         pd.app_ctx.point_cloud_store.pointCloudDataUpdated(pd.samples.?, Vec3f, pd.sample_color);
@@ -1246,6 +1263,14 @@ pub fn sdlEvent(m: *Module, event: *const c.SDL_Event) bool {
             if (smp.dragged_sample) |_| {
                 smp.dragged_sample = null;
                 smp.original_vertex_sample_dragged = null;
+                if (pd.hot_reload_parameterization) {
+                    pd.connectSamples(info.std_datas.edge_length.?, info.std_datas.corner_angle.?) catch |err| {
+                        std.debug.print("Error during samples connectivity computation: {}\n", .{err});
+                    };
+                    pd.parameterizeSamplePatches() catch |err| {
+                        std.debug.print("Error during sample patches parameterization: {}\n", .{err});
+                    };
+                }
                 smp.app_ctx.view.requestRedraw();
                 break :blk true;
             }
@@ -1304,6 +1329,8 @@ pub fn rightPanel(m: *Module) void {
     defer c.ImGui_PopItemWidth();
 
     {
+        if (c.ImGui_Checkbox("Hot reload Parameterization", &pd.hot_reload_parameterization))
+            pd.app_ctx.view.requestRedraw();
         c.ImGui_SeparatorText("Samples generation");
         c.ImGui_Text("Minimum distance");
         c.ImGui_PushID("Minimum distance");
