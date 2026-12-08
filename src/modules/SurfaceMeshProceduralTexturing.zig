@@ -378,9 +378,9 @@ pub fn rightPanel(m: *Module) void {
         if (c.ImGui_Checkbox("", &tnb_data.procedural_texturing_parameters.compensate_distorsions)) {
             if (tnb_data.procedural_texturing_parameters.compensate_distorsions) {
                 // Solve for continuous per-patch UVs once when enabling compensation, then upload them for rendering.
-                var ibo = info.triangles_ibo;
+                var ibo = info.triangles_ibo.ibo.?;
                 const corrected_uvs = textureDistorsions.computeCorrectedTextureUVs(smpt.app_ctx.allocator, smpt.app_ctx.io, sm, info.std_datas.vertex_position.?, &ibo, tnb_data.parameterization_data.triangle_uvs);
-                tnb_data.procedural_texturing_parameters.corrected_uvs_vbo = smpt.app_ctx.surface_mesh_store.dataVBORefreshData(.face, [3][3]Vec2f, corrected_uvs);
+                tnb_data.procedural_texturing_parameters.corrected_uvs_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.face, [3][3]Vec2f, corrected_uvs);
             }
             smpt.app_ctx.view.requestRedraw();
         }
@@ -571,7 +571,7 @@ pub fn draw(m: *Module, view_matrix: Mat4f, projection_matrix: Mat4f) void {
         if (p.draw_texture and p.initialized and p.texture_initialized) {
             p.procedural_texturing_parameters.view_matrix = @bitCast(view_matrix);
             p.procedural_texturing_parameters.projection_matrix = @bitCast(projection_matrix);
-            p.procedural_texturing_parameters.draw(info.triangles_ibo);
+            p.procedural_texturing_parameters.draw(info.triangles_ibo.ibo.?);
         }
     }
 }
