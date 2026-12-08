@@ -227,12 +227,13 @@ pub const ParameterizationData = struct {
         pd.samples.?.removePoint(sample);
     }
 
-    fn generateSamples(
+    pub fn generateSamples(
         pd: *ParameterizationData,
         sm_bvh: *bvh.TrianglesBVH,
         vertex_position: SurfaceMesh.VertexData(Vec3f),
         face_normal: SurfaceMesh.FaceData(Vec3f),
         poisson_radius: f32,
+        avoidance_bias: ?sampling.AvoidanceBiasConfig,
     ) !void {
         if (pd.samples) |samples| {
             samples.clearRetainingCapacity();
@@ -242,26 +243,42 @@ pub const ParameterizationData = struct {
             pd.samples = try pd.app_ctx.point_cloud_store.createPointCloud(pc_name);
             const info = pd.app_ctx.point_cloud_store.pointCloudInfo(pd.samples.?);
             pd.sample_position = info.std_datas.position.?; // the PointCloud has just been created, its std datas are available
-            pd.sample_surface_point = try pd.samples.?.addData(SurfacePoint, "surface_point");
-            pd.sample_color = try pd.samples.?.addData(Vec3f, "color");
+            pd.sample_surface_point, _ = try pd.samples.?.getOrAddData(SurfacePoint, "surface_point");
+            pd.sample_color, _ = try pd.samples.?.getOrAddData(Vec3f, "color");
             pd.app_ctx.point_cloud_store.setPointCloudStdData(pd.samples.?, .{ .position = pd.sample_position });
-            pd.samplesID_per_vertex = try pd.surface_mesh.addData(.vertex, i32, "samplesID");
+            pd.samplesID_per_vertex, _ = try pd.surface_mesh.getOrAddData(.vertex, i32, "samplesID");
         }
 
         const t = std.Io.Timestamp.now(pd.app_ctx.io, .real);
 
-        try sampling.poissonDiskSamplePointsOnSurface(
-            pd.app_ctx.allocator,
-            pd.app_ctx.rng.random(),
-            pd.surface_mesh,
-            sm_bvh,
-            vertex_position,
-            face_normal,
-            pd.samples.?,
-            &pd.sample_position,
-            &pd.sample_surface_point,
-            poisson_radius,
-        );
+        if (avoidance_bias) |bias_config| {
+            try sampling.biasedPoissonDiskSamplePointsOnSurface(
+                pd.app_ctx.allocator,
+                pd.app_ctx.rng.random(),
+                pd.surface_mesh,
+                sm_bvh,
+                vertex_position,
+                face_normal,
+                pd.samples.?,
+                &pd.sample_position,
+                &pd.sample_surface_point,
+                poisson_radius,
+                bias_config,
+            );
+        } else {
+            try sampling.poissonDiskSamplePointsOnSurface(
+                pd.app_ctx.allocator,
+                pd.app_ctx.rng.random(),
+                pd.surface_mesh,
+                sm_bvh,
+                vertex_position,
+                face_normal,
+                pd.samples.?,
+                &pd.sample_position,
+                &pd.sample_surface_point,
+                poisson_radius,
+            );
+        }
 
         // init samplesID_per_vertex to -1 for each underlying surfacemesh vertices
         var underlying_sm_v_it = pd.surface_mesh.vertexIterator();
@@ -310,13 +327,22 @@ pub const ParameterizationData = struct {
         pd.app_ctx.view.requestRedraw();
     }
 
-    fn connectSamples(
+    pub fn connectSamples(
         pd: *ParameterizationData,
         edge_length: SurfaceMesh.EdgeData(f32),
+        corner_angle: SurfaceMesh.CornerData(f32),
     ) !void {
         if (pd.samples == null) {
             return error.SamplesNotGenerated;
         }
+
+        if (pd.it_ctx == null) {
+            var ctx = try intrinsic_triangulation.ITContext.init(pd.app_ctx.allocator, pd.app_ctx.rng.random(), pd.surface_mesh, edge_length, corner_angle);
+            errdefer ctx.deinit();
+            try ctx.flipToDelaunay();
+            pd.it_ctx = ctx;
+        }
+
         // create or clear the samples SurfaceMesh and its associated data
         if (pd.samples_surface_mesh) |ssm| {
             var edge_path_it = pd.ssm_edge_path.data.iterator();
@@ -330,12 +356,9 @@ pub const ParameterizationData = struct {
             pd.samples_surface_mesh = try pd.app_ctx.surface_mesh_store.createSurfaceMesh(ssm_name);
             const info = pd.app_ctx.surface_mesh_store.surfaceMeshInfo(pd.samples_surface_mesh.?);
             pd.ssm_vertex_position = info.std_datas.vertex_position.?; // the SurfaceMesh has just been created, its std datas are available
-            const maybe_ssm_vertex_sample = try pd.samples_surface_mesh.?.getOrAddData(.vertex, PointCloud.Point, "sample");
-            pd.ssm_vertex_sample = maybe_ssm_vertex_sample.@"0";
-            const maybe_ssm_edge_path = try pd.samples_surface_mesh.?.getOrAddData(.edge, std.ArrayList(SurfaceMesh.Dart), "edge_path");
-            pd.ssm_edge_path = maybe_ssm_edge_path.@"0";
-            const maybe_ssm_ref_direction = try pd.samples_surface_mesh.?.getOrAddData(.vertex, Vec3f, "dir_ref_tile");
-            pd.ref_direction_per_sample = maybe_ssm_ref_direction.@"0";
+            pd.ssm_vertex_sample, _ = try pd.samples_surface_mesh.?.getOrAddData(.vertex, PointCloud.Point, "sample");
+            pd.ssm_edge_path, _ = try pd.samples_surface_mesh.?.getOrAddData(.edge, std.ArrayList(SurfaceMesh.Dart), "edge_path");
+            pd.ref_direction_per_sample, _ = try pd.samples_surface_mesh.?.getOrAddData(.vertex, Vec3f, "dir_ref_tile");
             pd.app_ctx.surface_mesh_store.setSurfaceMeshStdData(pd.samples_surface_mesh.?, .{ .vertex_position = pd.ssm_vertex_position });
         }
 
@@ -491,6 +514,8 @@ pub const ParameterizationData = struct {
 
         try pd.samples_surface_mesh.?.initCells(.vertex); // should be a no-op as the vertices have been set, and no boundary face has been added
         try pd.samples_surface_mesh.?.initCells(.edge);
+        // Cleanup may visit every edge even if connectivity or a later path fails.
+        pd.ssm_edge_path.data.fill(.empty);
         try pd.samples_surface_mesh.?.initCells(.face);
 
         if (builtin.mode == .debug) {
@@ -556,7 +581,7 @@ pub const ParameterizationData = struct {
         zgp_log.info("Samples SurfaceMesh computed in : {d:.3}ms", .{elapsed / std.time.ns_per_ms});
     }
 
-    fn parameterizeSamplePatches(
+    pub fn parameterizeSamplePatches(
         pd: *ParameterizationData,
     ) !void {
         if (pd.samples_surface_mesh == null) {
@@ -653,6 +678,7 @@ pub const ParameterizationData = struct {
             {
                 var dart_it = pd.samples_surface_mesh.?.vertexDartIterator(pd.samples_surface_mesh.?.dart(ssm_v));
                 while (dart_it.next()) |d| {
+                    if (pd.samples_surface_mesh.?.isBoundaryDart(d)) continue;
                     const d1 = pd.samples_surface_mesh.?.phi1(d);
                     const edge_path = pd.ssm_edge_path.value(pd.samples_surface_mesh.?.edge(d1));
                     for (edge_path.items) |dart| {
@@ -677,6 +703,7 @@ pub const ParameterizationData = struct {
                 var problematic = false;
                 var origin_dart_it = pd.surface_mesh.vertexDartIterator(pd.surface_mesh.dart(origin_v));
                 while (origin_dart_it.next()) |d| {
+                    if (pd.surface_mesh.isBoundaryDart(d)) continue;
                     const f = pd.surface_mesh.face(d);
                     if (!patch_faces_visited.isMarked(f)) {
                         patch_faces_visited.mark(f);
@@ -697,7 +724,9 @@ pub const ParameterizationData = struct {
                         if (patch_boundary_edge_indices.contains(pd.surface_mesh.edge(d).index)) {
                             continue; // do not cross a patch boundary edge
                         }
-                        const nf = pd.surface_mesh.face(pd.surface_mesh.phi2(d));
+                        const opposite = pd.surface_mesh.phi2(d);
+                        if (pd.surface_mesh.isBoundaryDart(opposite)) continue;
+                        const nf = pd.surface_mesh.face(opposite);
                         if (!patch_faces_visited.isMarked(nf)) {
                             patch_faces_visited.mark(nf);
                             try patch_faces.append(pd.app_ctx.allocator, nf);
@@ -1261,6 +1290,11 @@ pub fn rightPanel(m: *Module) void {
 
     const UiData = struct {
         var poisson_radius: f32 = 0.03;
+        var curvature_biased: bool = false;
+        var num_buckets: c_int = 6;
+        var max_valid_candidates: c_int = 5;
+        var use_hard_reject: bool = false;
+        var hard_reject_threshold: f32 = 0.8;
         var selected_vertex_set: ?*SurfaceMesh.VertexSet = null;
     };
 
@@ -1275,19 +1309,47 @@ pub fn rightPanel(m: *Module) void {
         c.ImGui_PushID("Minimum distance");
         _ = c.ImGui_InputFloat("", @ptrCast(&UiData.poisson_radius));
         c.ImGui_PopID();
+        _ = c.ImGui_Checkbox("Curvature biased", &UiData.curvature_biased);
+        if (UiData.curvature_biased) {
+            c.ImGui_Text("Buckets");
+            c.ImGui_PushID("BiasBuckets");
+            _ = c.ImGui_SliderIntEx("", &UiData.num_buckets, 1, 16, "%d", c.ImGuiSliderFlags_AlwaysClamp);
+            c.ImGui_PopID();
+            c.ImGui_Text("Max valid candidates");
+            c.ImGui_PushID("BiasMaxValidCandidates");
+            _ = c.ImGui_SliderIntEx("", &UiData.max_valid_candidates, 1, 20, "%d", c.ImGuiSliderFlags_AlwaysClamp);
+            c.ImGui_PopID();
+            _ = c.ImGui_Checkbox("Hard reject threshold", &UiData.use_hard_reject);
+            if (UiData.use_hard_reject) {
+                c.ImGui_PushID("BiasHardRejectThreshold");
+                _ = c.ImGui_SliderFloatEx("", &UiData.hard_reject_threshold, 0.0, 1.0, "%.2f", c.ImGuiSliderFlags_AlwaysClamp);
+                c.ImGui_PopID();
+            }
+        }
+        const curvature_datas = smp.app_ctx.surface_mesh_curvature.surfaceMeshCurvatureDatas(sm);
         const disabled =
             !info.bvh.initialized or
             info.std_datas.vertex_position == null or
-            info.std_datas.face_normal == null;
+            info.std_datas.face_normal == null or
+            (UiData.curvature_biased and curvature_datas.vertex_kgaussian == null);
         if (disabled) {
             c.ImGui_BeginDisabled(true);
         }
         if (c.ImGui_ButtonEx("Generate samples", c.ImVec2{ .x = c.ImGui_GetContentRegionAvail().x, .y = 0.0 })) {
+            const avoidance_bias: ?sampling.AvoidanceBiasConfig = if (UiData.curvature_biased) .{
+                .avoidance = curvature_datas.vertex_kgaussian.?,
+                .transform = .abs,
+                .vertex_area = info.std_datas.vertex_area,
+                .num_buckets = @intCast(@max(UiData.num_buckets, 1)),
+                .max_valid_candidates = @intCast(@max(UiData.max_valid_candidates, 1)),
+                .hard_reject_threshold = if (UiData.use_hard_reject) UiData.hard_reject_threshold else null,
+            } else null;
             pd.generateSamples(
                 &info.bvh,
                 info.std_datas.vertex_position.?,
                 info.std_datas.face_normal.?,
                 UiData.poisson_radius,
+                avoidance_bias,
             ) catch |err| {
                 std.debug.print("Error during sampling: {}\n", .{err});
             };
@@ -1299,6 +1361,7 @@ pub fn rightPanel(m: *Module) void {
                 \\ Following data should be available:
                 \\ - std vertex_position
                 \\ - std face_normal
+                \\ - Gaussian curvature (when curvature biased)
             );
             c.ImGui_EndDisabled();
         }
@@ -1313,25 +1376,7 @@ pub fn rightPanel(m: *Module) void {
             c.ImGui_BeginDisabled(true);
         }
         if (c.ImGui_ButtonEx("Connect samples", c.ImVec2{ .x = c.ImGui_GetContentRegionAvail().x, .y = 0.0 })) {
-            // if needed, initialize the intrinsic triangulation context and flip edges to make it Delaunay
-            // WARNING: strong hypothesis that the underlying SurfaceMesh is not modified between successive calls
-            // otherwise, the intrinsic triangulation should be re-initialized and the Delaunay flip should be performed again
-            if (pd.it_ctx == null) {
-                pd.it_ctx = intrinsic_triangulation.ITContext.init(
-                    smp.app_ctx.allocator,
-                    smp.app_ctx.io,
-                    smp.app_ctx.rng.random(),
-                    sm,
-                    info.std_datas.edge_length.?,
-                    info.std_datas.corner_angle.?,
-                ) catch null;
-                if (pd.it_ctx) |*it_ctx| {
-                    it_ctx.flipToDelaunay() catch |err| {
-                        std.debug.print("Error during intrinsic triangulation Delaunay flip: {}\n", .{err});
-                    };
-                }
-            }
-            pd.connectSamples(info.std_datas.edge_length.?) catch |err| {
+            pd.connectSamples(info.std_datas.edge_length.?, info.std_datas.corner_angle.?) catch |err| {
                 std.debug.print("Error during samples connectivity computation: {}\n", .{err});
             };
         }

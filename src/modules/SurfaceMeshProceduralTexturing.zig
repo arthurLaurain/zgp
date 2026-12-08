@@ -263,7 +263,77 @@ fn loadShaderSource(io: std.Io, path: []const u8, buf: []u8) ![:0]u8 {
     return buf[0..file.len :0];
 }
 
-/// Part of the Module interface.
+pub fn initializeData(smpt: *SurfaceMeshProceduralTexturing, sm: *SurfaceMesh) !void {
+    const info = smpt.app_ctx.surface_mesh_store.surfaceMeshInfo(sm);
+    const tnb_data = smpt.surface_meshes_data.getPtr(sm).?;
+    try tnb_data.init(info.std_datas.vertex_position.?);
+
+    // We assign VBOs stored in module before parameters init
+    tnb_data.procedural_texturing_parameters.vertices_position_vbo = tnb_data.position_vbo;
+    tnb_data.procedural_texturing_parameters.setVertexAttribArray(.position, tnb_data.position_vbo.?, 0, 0);
+    smpt.setSurfaceMeshVectorData(sm, .{ .data = tnb_data.vertex_ref_edge_vec.?.data });
+    tnb_data.procedural_texturing_parameters.vertices_normal_vbo = tnb_data.normal_vbo.?;
+
+    const triangle_uvs_data = tnb_data.parameterization_data.triangle_uvs;
+    tnb_data.procedural_texturing_parameters.face_triangle_uvs = smpt.app_ctx.surface_mesh_store.dataVBO(.face, TriangleUVs, triangle_uvs_data);
+    tnb_data.procedural_texturing_parameters.dir_ref_tile_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, Vec3f, tnb_data.parameterization_data.ref_direction_per_sample);
+    tnb_data.procedural_texturing_parameters.normal_samples_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, Vec3f, tnb_data.parameterization_data.normal_per_sample);
+}
+
+pub fn initializeTexture(smpt: *SurfaceMeshProceduralTexturing, sm: *SurfaceMesh) !void {
+    const tnb_data = smpt.surface_meshes_data.getPtr(sm).?;
+    const t = std.Io.Timestamp.now(smpt.app_ctx.io, .real);
+    tnb_data.procedural_texturing_parameters.blending_mode = BlendingMode.LINEAR;
+    var path_buffer: [128]u8 = undefined;
+    const path_str = std.mem.sliceTo(&tnb_data.exemplar_texture_path, 0);
+
+    var texData: TextureData = undefined;
+    const p = &[_]Texture2D.Parameter{
+        .{ .name = gl.TEXTURE_WRAP_S, .value = gl.REPEAT },
+        .{ .name = gl.TEXTURE_WRAP_T, .value = gl.REPEAT },
+        .{ .name = gl.TEXTURE_MIN_FILTER, .value = gl.NEAREST_MIPMAP_LINEAR },
+        .{ .name = gl.TEXTURE_MAG_FILTER, .value = gl.NEAREST_MIPMAP_LINEAR },
+    };
+
+    var path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}.png", .{path_str}, 0) catch return error.TexturePathTooLong;
+
+    var tex_exemplar = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
+    if (tex_exemplar == null) {
+        path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}.exr", .{path_str}, 0) catch return error.TexturePathTooLong;
+        tex_exemplar = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
+    }
+    if (tex_exemplar) |exemplar| {
+        tnb_data.texture_initialized = true;
+        texData.exemplar_texture = exemplar;
+        path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}_p.png", .{path_str}, 0) catch return error.TexturePathTooLong;
+        texData.exemplar_texture_priority = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
+        if (texData.exemplar_texture_priority == null) {
+            path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}_p.exr", .{path_str}, 0) catch return error.TexturePathTooLong;
+            texData.exemplar_texture_priority = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
+        }
+        path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}_n.png", .{path_str}, 0) catch return error.TexturePathTooLong;
+        texData.exemplar_texture_normal = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
+        if (texData.exemplar_texture_normal == null) {
+            path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}_n.exr", .{path_str}, 0) catch return error.TexturePathTooLong;
+            texData.exemplar_texture_normal = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
+        }
+
+        path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}_r.png", .{path_str}, 0) catch return error.TexturePathTooLong;
+        texData.exemplar_texture_roughness = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
+        if (texData.exemplar_texture_roughness == null) {
+            path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}_r.exr", .{path_str}, 0) catch return error.TexturePathTooLong;
+            std.log.debug("{s}\n", .{path});
+            texData.exemplar_texture_roughness = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
+        }
+        tnb_data.procedural_texturing_parameters.textureData = texData;
+        smpt.app_ctx.view.requestRedraw();
+    } else {
+        return error.ExemplarTextureMissing;
+    }
+    const elapsed: f64 = @floatFromInt(std.Io.Timestamp.untilNow(t, smpt.app_ctx.io, .real).nanoseconds);
+    zgp_log.info("Texture initialized in {d:.3}ms", .{elapsed / std.time.ns_per_ms});
+}
+
 /// Describe the right-click menu interface.
 pub fn rightPanel(m: *Module) void {
     const smpt: *SurfaceMeshProceduralTexturing = @alignCast(@fieldParentPtr("module", m));
@@ -285,20 +355,7 @@ pub fn rightPanel(m: *Module) void {
         c.ImGui_BeginDisabled(true);
     }
     if (c.ImGui_ButtonEx(if (tnb_data.initialized) "Reinitialize data" else "Initialize data", c.ImVec2{ .x = c.ImGui_GetContentRegionAvail().x, .y = 0.0 })) {
-        tnb_data.init(info.std_datas.vertex_position.?) catch |err| {
-            std.debug.print("Failed to initialize Procedural Texturing data for SurfaceMesh: {}\n", .{err});
-        };
-
-        // We assign VBOs stored in module before parameters init
-        tnb_data.procedural_texturing_parameters.vertices_position_vbo = tnb_data.position_vbo;
-        tnb_data.procedural_texturing_parameters.setVertexAttribArray(.position, tnb_data.position_vbo.?, 0, 0);
-        smpt.setSurfaceMeshVectorData(sm, .{ .data = tnb_data.vertex_ref_edge_vec.?.data });
-        tnb_data.procedural_texturing_parameters.vertices_normal_vbo = tnb_data.normal_vbo.?;
-
-        const triangle_uvs_data = tnb_data.parameterization_data.triangle_uvs;
-        tnb_data.procedural_texturing_parameters.face_triangle_uvs = smpt.app_ctx.surface_mesh_store.dataVBO(.face, TriangleUVs, triangle_uvs_data);
-        tnb_data.procedural_texturing_parameters.dir_ref_tile_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, Vec3f, tnb_data.parameterization_data.ref_direction_per_sample);
-        tnb_data.procedural_texturing_parameters.normal_samples_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, Vec3f, tnb_data.parameterization_data.normal_per_sample);
+        smpt.initializeData(sm) catch |err| zgp_log.err("Failed to initialize procedural texture data: {}", .{err});
     }
     if (disabled) {
         imgui_utils.tooltip(
@@ -337,9 +394,9 @@ pub fn rightPanel(m: *Module) void {
         if (c.ImGui_Checkbox("", &tnb_data.procedural_texturing_parameters.compensate_distorsions)) {
             if (tnb_data.procedural_texturing_parameters.compensate_distorsions) {
                 // Solve for continuous per-patch UVs once when enabling compensation, then upload them for rendering.
-                var ibo = info.triangles_ibo;
+                var ibo = info.triangles_ibo.ibo.?;
                 const corrected_uvs = textureDistorsions.computeCorrectedTextureUVs(smpt.app_ctx.allocator, smpt.app_ctx.io, sm, info.std_datas.vertex_position.?, &ibo, tnb_data.parameterization_data.triangle_uvs);
-                tnb_data.procedural_texturing_parameters.corrected_uvs_vbo = smpt.app_ctx.surface_mesh_store.dataVBORefreshData(.face, [3][3]Vec2f, corrected_uvs);
+                tnb_data.procedural_texturing_parameters.corrected_uvs_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.face, [3][3]Vec2f, corrected_uvs);
             }
             smpt.app_ctx.view.requestRedraw();
         }
@@ -350,56 +407,7 @@ pub fn rightPanel(m: *Module) void {
         _ = c.ImGui_InputText("", &tnb_data.exemplar_texture_path, @sizeOf([128]u8), 0);
         c.ImGui_PopID();
         if (c.ImGui_Button("Initialize texture")) {
-            const t = std.Io.Timestamp.now(smpt.app_ctx.io, .real);
-            tnb_data.procedural_texturing_parameters.blending_mode = BlendingMode.LINEAR;
-            var path_buffer: [128]u8 = undefined;
-            const path_str = std.mem.sliceTo(&tnb_data.exemplar_texture_path, 0);
-
-            var texData: TextureData = undefined;
-            const p = &[_]Texture2D.Parameter{
-                .{ .name = gl.TEXTURE_WRAP_S, .value = gl.REPEAT },
-                .{ .name = gl.TEXTURE_WRAP_T, .value = gl.REPEAT },
-                .{ .name = gl.TEXTURE_MIN_FILTER, .value = gl.NEAREST_MIPMAP_LINEAR },
-                .{ .name = gl.TEXTURE_MAG_FILTER, .value = gl.NEAREST_MIPMAP_LINEAR },
-            };
-
-            var path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}.png", .{path_str}, 0) catch unreachable;
-
-            var tex_exemplar = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
-            if (tex_exemplar == null) {
-                path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}.exr", .{path_str}, 0) catch unreachable;
-                tex_exemplar = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
-            }
-            if (tex_exemplar) |exemplar| {
-                tnb_data.texture_initialized = true;
-                texData.exemplar_texture = exemplar;
-                path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}_p.png", .{path_str}, 0) catch unreachable;
-                texData.exemplar_texture_priority = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
-                if (texData.exemplar_texture_priority == null) {
-                    path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}_p.exr", .{path_str}, 0) catch unreachable;
-                    texData.exemplar_texture_priority = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
-                }
-                path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}_n.png", .{path_str}, 0) catch unreachable;
-                texData.exemplar_texture_normal = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
-                if (texData.exemplar_texture_normal == null) {
-                    path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}_n.exr", .{path_str}, 0) catch unreachable;
-                    texData.exemplar_texture_normal = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
-                }
-
-                path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}_r.png", .{path_str}, 0) catch unreachable;
-                texData.exemplar_texture_roughness = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
-                if (texData.exemplar_texture_roughness == null) {
-                    path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}_r.exr", .{path_str}, 0) catch unreachable;
-                    std.log.debug("{s}\n", .{path});
-                    texData.exemplar_texture_roughness = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
-                }
-                tnb_data.procedural_texturing_parameters.textureData = texData;
-                smpt.app_ctx.view.requestRedraw();
-            } else {
-                std.log.debug("Failed to load exemplar texture\n", .{});
-            }
-            const elapsed: f64 = @floatFromInt(std.Io.Timestamp.untilNow(t, smpt.app_ctx.io, .real).nanoseconds);
-            zgp_log.info("Textures initialized in : {d:.3}ms", .{elapsed / std.time.ns_per_ms});
+            smpt.initializeTexture(sm) catch |err| zgp_log.err("Failed to initialize texture: {}", .{err});
         }
 
         if (tnb_data.texture_initialized) {
@@ -579,7 +587,7 @@ pub fn draw(m: *Module, view_matrix: Mat4f, projection_matrix: Mat4f) void {
         if (p.draw_texture and p.initialized and p.texture_initialized) {
             p.procedural_texturing_parameters.view_matrix = @bitCast(view_matrix);
             p.procedural_texturing_parameters.projection_matrix = @bitCast(projection_matrix);
-            p.procedural_texturing_parameters.draw(info.triangles_ibo);
+            p.procedural_texturing_parameters.draw(info.triangles_ibo.ibo.?);
         }
     }
 }

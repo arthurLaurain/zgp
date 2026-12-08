@@ -22,6 +22,7 @@ pub fn build(b: *std.Build) void {
         .files = &.{
             "predicates.c",
         },
+        .flags = &.{"-std=gnu17", "-ffp-contract=off"},
     });
     lib.installHeadersDirectory(
         b.path("include"),

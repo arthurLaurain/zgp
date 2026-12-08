@@ -273,7 +273,7 @@ pub fn sdlEvent(m: *Module, event: *const c.SDL_Event) bool {
             const info = sm_store.surfaceMeshInfo(sm);
             if (info.std_datas.vertex_position) |vertex_position| {
                 var sel_ctx: selection.WithinSphereSelectionContext = .{};
-                sel_ctx.init(sm, vertex_position, fg.selection_radius) catch |err| {
+                sel_ctx.init(sm, vertex_position) catch |err| {
                     std.debug.print("Failed to initialize selection context: {}\n", .{err});
                     break :blk false;
                 };
@@ -282,7 +282,7 @@ pub fn sdlEvent(m: *Module, event: *const c.SDL_Event) bool {
                 const action: SelectionAction = if (modState & c.SDL_KMOD_SHIFT != 0) .remove else .add;
 
                 if (fg.hovered_cell) |cell| {
-                    sel_ctx.cellsWithinSphereAroundVertex(.{ .index = cell.index }) catch |err|
+                    sel_ctx.cellsWithinSphereAroundVertex(.{ .index = cell.index }, fg.selection_radius) catch |err|
                         {
                             std.debug.print("Failed to select cells within sphere: {}\\n", .{err});
                             break :blk false;
@@ -294,15 +294,12 @@ pub fn sdlEvent(m: *Module, event: *const c.SDL_Event) bool {
                     var op_param: FieldOperationParam = .{};
                     for (sel_ctx.vertex_buffer.items) |cell| {
                         list_vertices_changed.append(fg.app_ctx.allocator, cell.index) catch unreachable;
-                        switch (fg.op) {
-                            exponential_decay => {
-                                const v1 = vertex_position.value(cell);
-                                const v2 = vertex_position.value(fg.hovered_cell.?);
-                                op_param.distance = vec.norm(vec.sub(v1, v2));
-                                op_param.radius_expo = fgd.point_sphere_shader_parameters.sphere_radius;
-                                op_param.slope_expo = fg.exponential_slope;
-                            },
-                            else => {},
+                        if (fg.op == &exponential_decay) {
+                            const v1 = vertex_position.value(cell);
+                            const v2 = vertex_position.value(fg.hovered_cell.?);
+                            op_param.distance = vec.norm(vec.sub(v1, v2));
+                            op_param.radius_expo = fgd.point_sphere_shader_parameters.sphere_radius;
+                            op_param.slope_expo = fg.exponential_slope;
                         }
                         switch (action) {
                             .add => {
@@ -404,11 +401,8 @@ pub fn rightPanel(m: *Module) void {
         c.ImGui_SeparatorText("Fields operations parameters");
         if (fg.field_edited) |_| {
             _ = c.ImGui_SliderFloat(" Value increment", &fg.value_increment, 0, 10);
-            switch (fg.op) {
-                exponential_decay => {
-                    _ = (c.ImGui_SliderFloat("Exponential decay slope", &fg.exponential_slope, 0, 100));
-                },
-                else => {},
+            if (fg.op == &exponential_decay) {
+                _ = c.ImGui_SliderFloat("Exponential decay slope", &fg.exponential_slope, 0, 100);
             }
 
             // _ = c.ImGui_SliderInt("K-neighborhood", &fg.k_neighborhood, 1, 5);
