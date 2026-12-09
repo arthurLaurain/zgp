@@ -79,7 +79,7 @@ const TnBData = struct {
         tbd.procedural_texturing_parameters.initFieldTBOBuffer(tbd.parameterization_data.samplesID_per_vertex.data.storage.items.len);
         tbd.vertex_position = vertex_position;
 
-        const s = "rock";
+        const s = "squid";
         @memcpy(tbd.exemplar_texture_path[0..s.len], s);
 
         if (!tbd.initialized) {
@@ -402,7 +402,7 @@ pub fn rightPanel(m: *Module) void {
         if (c.ImGui_Checkbox("", &tnb_data.procedural_texturing_parameters.compensate_distorsions)) {
             if (tnb_data.procedural_texturing_parameters.compensate_distorsions) {
                 // Solve for continuous per-patch UVs once when enabling compensation, then upload them for rendering.
-                var ibo = info.triangles_ibo.ibo.?;
+                var ibo = smpt.app_ctx.surface_mesh_store.primitiveIBO(sm, .triangles);
                 const corrected_uvs = textureDistorsions.computeCorrectedTextureUVs(smpt.app_ctx.allocator, smpt.app_ctx.io, sm, info.std_datas.vertex_position.?, &ibo, tnb_data.parameterization_data.triangle_uvs);
                 tnb_data.procedural_texturing_parameters.corrected_uvs_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.face, [3][3]Vec2f, corrected_uvs);
             }
@@ -644,13 +644,12 @@ pub fn draw(m: *Module, view_matrix: Mat4f, projection_matrix: Mat4f) void {
     var sm_it = smpt.app_ctx.surface_mesh_store.surface_meshes.iterator();
     while (sm_it.next()) |entry| {
         const sm = entry.value_ptr.*;
-        const info = smpt.app_ctx.surface_mesh_store.surfaceMeshInfo(sm);
 
         const p = smpt.surface_meshes_data.getPtr(sm).?;
         if (p.draw_texture and p.initialized and p.texture_initialized) {
             p.procedural_texturing_parameters.view_matrix = @bitCast(view_matrix);
             p.procedural_texturing_parameters.projection_matrix = @bitCast(projection_matrix);
-            p.procedural_texturing_parameters.draw(info.triangles_ibo.ibo.?);
+            p.procedural_texturing_parameters.draw(smpt.app_ctx.surface_mesh_store.primitiveIBO(sm, .triangles));
         }
     }
 }
