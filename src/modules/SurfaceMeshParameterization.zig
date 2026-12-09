@@ -55,6 +55,7 @@ pub const ParameterizationData = struct {
     sample_position: PointCloud.PointData(Vec3f) = undefined, // optional, only useful for inspection of the samples
     sample_color: PointCloud.PointData(Vec3f) = undefined, // optional, only useful for inspection of the samples
     samples_texture_position: PointCloud.PointData(Vec2f) = undefined, // for each sample, the corresponding texture position in the exemplar texture (used for procedural texturing)
+    sample_ssm_vertex: PointCloud.PointData(SurfaceMesh.Vertex) = undefined, // for each sample, its vertex in samples_surface_mesh
 
     vertex_sample: std.AutoHashMapUnmanaged(u32, void) = .empty, // for each underlying SurfaceMesh vertex, whether it has a sample snapped to it
     // the samples SurfaceMesh is a triangulation of the samples
@@ -437,8 +438,7 @@ pub const ParameterizationData = struct {
         var darts_array_lists_arena = std.heap.ArenaAllocator.init(pd.app_ctx.allocator);
         defer darts_array_lists_arena.deinit();
         // this data is used to map each sample to the index of its corresponding vertex in the samples SurfaceMesh
-        var sample_ssm_vertex = try pd.samples.?.addData(SurfaceMesh.Vertex, "sample_ssm_vertex_index");
-        defer pd.samples.?.removeData(sample_ssm_vertex);
+        pd.sample_ssm_vertex, _ = try pd.samples.?.getOrAddData(SurfaceMesh.Vertex, "sample_ssm_vertex_index");
         // create a vertex in the samples SurfaceMesh for each sample
         point_it.reset();
         while (point_it.next()) |sample| {
@@ -447,7 +447,7 @@ pub const ParameterizationData = struct {
                 const vertex = try pd.samples_surface_mesh.?.addCell(.vertex); // get a new vertex
                 pd.ssm_vertex_position.valuePtr(vertex).* = pd.sample_position.value(sample); // copy the position of the sample to the new vertex
                 pd.ssm_vertex_sample.valuePtr(vertex).* = sample; // map the new vertex to the sample
-                sample_ssm_vertex.valuePtr(sample).* = vertex; // map the sample to the new vertex
+                pd.sample_ssm_vertex.valuePtr(sample).* = vertex; // map the sample to the new vertex
                 ssm_darts_of_vertex.valuePtr(vertex).* = try .initCapacity(darts_array_lists_arena.allocator(), 8);
             } else unreachable; // all samples are snapped to vertices, so this should never happen
         }
@@ -470,9 +470,9 @@ pub const ParameterizationData = struct {
                 const s1 = source_vertex_sample.get(sv1.?.index).?;
                 const s2 = source_vertex_sample.get(sv2.?.index).?;
                 if (s0 != s1 and s1 != s2 and s2 != s0) {
-                    const s0_ssm_vertex = sample_ssm_vertex.value(s0); // get the vertices in the samples SurfaceMesh corresponding to the samples
-                    const s1_ssm_vertex = sample_ssm_vertex.value(s1);
-                    const s2_ssm_vertex = sample_ssm_vertex.value(s2);
+                    const s0_ssm_vertex = pd.sample_ssm_vertex.value(s0); // get the vertices in the samples SurfaceMesh corresponding to the samples
+                    const s1_ssm_vertex = pd.sample_ssm_vertex.value(s1);
+                    const s2_ssm_vertex = pd.sample_ssm_vertex.value(s2);
                     const face = try pd.samples_surface_mesh.?.addUnboundedFace(3); // create a new triangle face in the samples SurfaceMesh
                     const d0 = face;
                     const d1 = pd.samples_surface_mesh.?.phi1(d0);
@@ -923,6 +923,7 @@ pub const ParameterizationData = struct {
         pd.sample_surface_point = undefined;
         pd.sample_color = undefined;
         pd.samples_texture_position = undefined;
+        pd.sample_ssm_vertex = undefined;
         // if the samples SurfaceMesh exists, destroy it
         if (pd.samples_surface_mesh) |ssm| {
             pd.app_ctx.surface_mesh_store.destroySurfaceMesh(ssm); // triggers the samplesSurfaceMeshDestroyed function

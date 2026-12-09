@@ -119,6 +119,91 @@ const TnBData = struct {
     }
 };
 
+fn patchUvAtSurfaceVertex(pd: *ParameterizationData, patch_sample: u32, vertex: SurfaceMesh.Vertex) ?Vec2f {
+    var dart_it = pd.surface_mesh.vertexDartIterator(pd.surface_mesh.dart(vertex));
+    while (dart_it.next()) |dart| {
+        if (pd.surface_mesh.isBoundaryDart(dart)) continue;
+
+        const face = pd.surface_mesh.face(dart);
+        const triangle_dart = pd.triangle_dart.value(face);
+        const triangle_uvs = pd.triangle_uvs.value(face);
+        const patch_slot = for (triangle_uvs.samples, 0..) |registered_sample, slot| {
+            if (registered_sample == patch_sample) break slot;
+        } else continue;
+
+        const triangle_vertices = [3]SurfaceMesh.Vertex{
+            pd.surface_mesh.vertex(triangle_dart),
+            pd.surface_mesh.vertex(pd.surface_mesh.phi1(triangle_dart)),
+            pd.surface_mesh.vertex(pd.surface_mesh.phi_1(triangle_dart)),
+        };
+        for (triangle_vertices, 0..) |triangle_vertex, corner| {
+            if (triangle_vertex.index == vertex.index) {
+                return triangle_uvs.uvs[patch_slot][corner];
+            }
+        }
+    }
+    return null;
+}
+
+fn texturePreviewPosition(
+    pd: *ParameterizationData,
+    patch_sample: u32,
+    vertex: SurfaceMesh.Vertex,
+    patch_origin_uv: Vec2f,
+    texture_origin: Vec2f,
+    scale: f32,
+    image_origin: Vec2f,
+    image_size: c.ImVec2,
+) ?c.ImVec2 {
+    const vertex_uv = patchUvAtSurfaceVertex(pd, patch_sample, vertex) orelse return null;
+    const relative_uv = vec.sub(vertex_uv, patch_origin_uv);
+    const texture_position: Vec2f = .{
+        std.math.clamp(texture_origin[0] + relative_uv[0] * scale, 0.0, 1.0),
+        std.math.clamp(texture_origin[1] + relative_uv[1] * scale, 0.0, 1.0),
+    };
+    return .{
+        .x = image_origin[0] + texture_position[0] * image_size.x,
+        .y = image_origin[1] + texture_position[1] * image_size.y,
+    };
+}
+
+fn drawShortestSampleEdgePath(
+    draw_list: [*c]c.ImDrawList,
+    pd: *ParameterizationData,
+    patch_sample: u32,
+    samples_edge: SurfaceMesh.Edge,
+    patch_origin_uv: Vec2f,
+    texture_origin: Vec2f,
+    scale: f32,
+    image_origin: Vec2f,
+    image_size: c.ImVec2,
+) void {
+    const edge_path = pd.ssm_edge_path.value(samples_edge);
+    for (edge_path.items) |dart| {
+        const start = texturePreviewPosition(
+            pd,
+            patch_sample,
+            pd.surface_mesh.vertex(dart),
+            patch_origin_uv,
+            texture_origin,
+            scale,
+            image_origin,
+            image_size,
+        ) orelse continue;
+        const end = texturePreviewPosition(
+            pd,
+            patch_sample,
+            pd.surface_mesh.vertex(pd.surface_mesh.phi1(dart)),
+            patch_origin_uv,
+            texture_origin,
+            scale,
+            image_origin,
+            image_size,
+        ) orelse continue;
+        c.ImDrawList_AddLineEx(draw_list, start, end, 0xFF00FF00, 2, 0);
+    }
+}
+
 app_ctx: *AppContext = undefined,
 surface_mesh_parameterization: *SurfaceMeshParameterization = undefined,
 module: Module = .{
@@ -448,11 +533,64 @@ pub fn rightPanel(m: *Module) void {
             if (tnb_data.parameterization_data.selected_sample) |selected_sample| {
                 const texture_position = tnb_data.parameterization_data.samples_texture_position.value(selected_sample);
                 if (texture_position[0] >= 0 and texture_position[0] <= 1 and texture_position[1] >= 0 and texture_position[1] <= 1) {
-                    const marker_position = c.ImVec2{
+                    const selected_position = c.ImVec2{
                         .x = tnb_data.imgui_screenspace_texture_position_rect_min[0] + texture_position[0] * image_size.x,
                         .y = tnb_data.imgui_screenspace_texture_position_rect_min[1] + texture_position[1] * image_size.y,
                     };
-                    c.ImDrawList_AddCircleFilled(c.ImGui_GetWindowDrawList(), marker_position, 5, 0xFF00FF00, 0);
+                    const draw_list = c.ImGui_GetWindowDrawList();
+                    if (tnb_data.parameterization_data.samples_surface_mesh) |samples_surface_mesh| {
+                        const pd = tnb_data.parameterization_data;
+                        const selected_surface_vertex = pd.surface_mesh.vertex(pd.sample_surface_point.value(selected_sample).type.vertex);
+                        if (patchUvAtSurfaceVertex(pd, selected_sample, selected_surface_vertex)) |selected_patch_uv| {
+                            const vertex = pd.sample_ssm_vertex.value(selected_sample);
+                            var dart_it = samples_surface_mesh.vertexDartIterator(samples_surface_mesh.dart(vertex));
+                            while (dart_it.next()) |dart| {
+                                if (samples_surface_mesh.isBoundaryDart(dart)) continue;
+                                drawShortestSampleEdgePath(
+                                    draw_list,
+                                    pd,
+                                    selected_sample,
+                                    samples_surface_mesh.edge(dart),
+                                    selected_patch_uv,
+                                    texture_position,
+                                    tnb_data.procedural_texturing_parameters.scale_tex_coords,
+                                    tnb_data.imgui_screenspace_texture_position_rect_min,
+                                    image_size,
+                                );
+                                drawShortestSampleEdgePath(
+                                    draw_list,
+                                    pd,
+                                    selected_sample,
+                                    samples_surface_mesh.edge(samples_surface_mesh.phi1(dart)),
+                                    selected_patch_uv,
+                                    texture_position,
+                                    tnb_data.procedural_texturing_parameters.scale_tex_coords,
+                                    tnb_data.imgui_screenspace_texture_position_rect_min,
+                                    image_size,
+                                );
+                            }
+
+                            dart_it.reset();
+                            while (dart_it.next()) |dart| {
+                                if (samples_surface_mesh.isBoundaryDart(dart)) continue;
+                                const neighbor_vertex = samples_surface_mesh.vertex(samples_surface_mesh.phi1(dart));
+                                const neighbor_sample = pd.ssm_vertex_sample.value(neighbor_vertex);
+                                const surface_vertex = pd.surface_mesh.vertex(pd.sample_surface_point.value(neighbor_sample).type.vertex);
+                                const neighbor_position = texturePreviewPosition(
+                                    pd,
+                                    selected_sample,
+                                    surface_vertex,
+                                    selected_patch_uv,
+                                    texture_position,
+                                    tnb_data.procedural_texturing_parameters.scale_tex_coords,
+                                    tnb_data.imgui_screenspace_texture_position_rect_min,
+                                    image_size,
+                                ) orelse continue;
+                                c.ImDrawList_AddCircleFilled(draw_list, neighbor_position, 5, 0xFFFF0000, 0);
+                            }
+                        }
+                    }
+                    c.ImDrawList_AddCircleFilled(draw_list, selected_position, 5, 0xFF0000FF, 0);
                 }
             }
             if (tnb_data.procedural_texturing_parameters.blending_mode == BlendingMode.MIXMAX) {
