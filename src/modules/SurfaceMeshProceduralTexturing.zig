@@ -70,6 +70,9 @@ const TnBData = struct {
     exemplar_texture_path: [EXEMPLAR_TEXTURE_PATH_SIZE]u8 = @splat(0),
     current_visu_option: u32 = 0,
     current_focus_sample: u32 = 1,
+    imgui_texture_visible: bool = false,
+    imgui_screenspace_texture_position_rect_min: Vec2f = .{ -1, -1 },
+    imgui_texture_image_size: Vec2f = .{ 200, 200 },
 
     pub fn init(tbd: *TnBData, vertex_position: SurfaceMesh.CellData(.vertex, Vec3f)) !void {
         tbd.procedural_texturing_parameters = .init();
@@ -121,6 +124,7 @@ surface_mesh_parameterization: *SurfaceMeshParameterization = undefined,
 module: Module = .{
     .name = "Surface Mesh Procedural Texturing",
     .supported_models = .{ .surface_mesh = true },
+    .receiveSdlEventsWhenImGuiCapturesMouse = true,
     .vtable = &.{
         .surfaceMeshCreated = surfaceMeshCreated,
         .surfaceMeshDestroyed = surfaceMeshDestroyed,
@@ -128,6 +132,7 @@ module: Module = .{
         .surfaceMeshDataUpdated = surfaceMeshDataUpdated,
         .surfaceMeshDataUpdatedWithCells = surfaceMeshDataUpdatedWithCells,
         .rightPanel = rightPanel,
+        .sdlEvent = sdlEvent,
         .draw = draw,
     },
 },
@@ -278,6 +283,10 @@ pub fn initializeData(smpt: *SurfaceMeshProceduralTexturing, sm: *SurfaceMesh) !
     tnb_data.procedural_texturing_parameters.face_triangle_uvs = smpt.app_ctx.surface_mesh_store.dataVBO(.face, TriangleUVs, triangle_uvs_data);
     tnb_data.procedural_texturing_parameters.dir_ref_tile_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, Vec3f, tnb_data.parameterization_data.ref_direction_per_sample);
     tnb_data.procedural_texturing_parameters.normal_samples_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, Vec3f, tnb_data.parameterization_data.normal_per_sample);
+    tnb_data.procedural_texturing_parameters.samples_texture_position_vbo = smpt.app_ctx.point_cloud_store.dataVBO(
+        Vec2f,
+        tnb_data.parameterization_data.samples_texture_position,
+    );
 }
 
 pub fn initializeTexture(smpt: *SurfaceMeshProceduralTexturing, sm: *SurfaceMesh) !void {
@@ -349,7 +358,6 @@ pub fn rightPanel(m: *Module) void {
 
     const info = sm_store.surfaceMeshInfo(sm);
     const tnb_data = smpt.surface_meshes_data.getPtr(sm).?;
-
     const disabled = info.std_datas.vertex_position == null or info.std_datas.vertex_normal == null or !tnb_data.parameterization_data.uv_computed;
     if (disabled) {
         c.ImGui_BeginDisabled(true);
@@ -433,8 +441,20 @@ pub fn rightPanel(m: *Module) void {
 
             c.ImGui_Text("Exemplar texture: ");
             const ratio = @as(f32, @floatFromInt(tnb_data.procedural_texturing_parameters.textureData.exemplar_texture.width)) / @as(f32, @floatFromInt(tnb_data.procedural_texturing_parameters.textureData.exemplar_texture.height));
-            c.ImGui_Image(.{ ._TexID = tnb_data.procedural_texturing_parameters.textureData.exemplar_texture.index, ._TexData = null }, c.ImVec2{ .x = @as(f32, @floatFromInt(200)) * ratio, .y = @as(f32, @floatFromInt(200)) });
-
+            c.ImGui_Image(.{ ._TexID = tnb_data.procedural_texturing_parameters.textureData.exemplar_texture.index, ._TexData = null }, c.ImVec2{ .x = tnb_data.imgui_texture_image_size[1] * ratio, .y = tnb_data.imgui_texture_image_size[1] * ratio });
+            tnb_data.imgui_texture_visible = c.ImGui_IsItemVisible();
+            tnb_data.imgui_screenspace_texture_position_rect_min = .{ c.ImGui_GetItemRectMin().x, c.ImGui_GetItemRectMin().y };
+            const image_size = c.ImGui_GetItemRectSize();
+            if (tnb_data.parameterization_data.selected_sample) |selected_sample| {
+                const texture_position = tnb_data.parameterization_data.samples_texture_position.value(selected_sample);
+                if (texture_position[0] >= 0 and texture_position[0] <= 1 and texture_position[1] >= 0 and texture_position[1] <= 1) {
+                    const marker_position = c.ImVec2{
+                        .x = tnb_data.imgui_screenspace_texture_position_rect_min[0] + texture_position[0] * image_size.x,
+                        .y = tnb_data.imgui_screenspace_texture_position_rect_min[1] + texture_position[1] * image_size.y,
+                    };
+                    c.ImDrawList_AddCircleFilled(c.ImGui_GetWindowDrawList(), marker_position, 5, 0xFF00FF00, 0);
+                }
+            }
             if (tnb_data.procedural_texturing_parameters.blending_mode == BlendingMode.MIXMAX) {
                 c.ImGui_Text("Exemplar priority texture: ");
                 c.ImGui_Image(.{ ._TexID = tnb_data.procedural_texturing_parameters.textureData.exemplar_texture_priority.?.index, ._TexData = null }, c.ImVec2{ .x = @as(f32, @floatFromInt(200)) * ratio, .y = @as(f32, @floatFromInt(200)) });
@@ -574,6 +594,49 @@ pub fn rightPanel(m: *Module) void {
             c.ImGui_PopID();
         }
     }
+}
+
+pub fn sdlEvent(m: *Module, event: *const c.SDL_Event) bool {
+    const smpt: *SurfaceMeshProceduralTexturing = @alignCast(@fieldParentPtr("module", m));
+    const sm = smpt.app_ctx.selected_model.surface_mesh;
+    const view = &smpt.app_ctx.view;
+    const tnb_data: *TnBData = smpt.surface_meshes_data.getPtr(sm).?;
+
+    return switch (event.type) {
+        c.SDL_EVENT_MOUSE_BUTTON_DOWN => blk: {
+            if (tnb_data.imgui_texture_visible) {
+                if (tnb_data.parameterization_data.selected_sample) |selected_sample| {
+                    const mouse_pos = c.ImGui_GetMousePos();
+                    const position_mouse_texture_space: Vec2f = .{
+                        mouse_pos.x - tnb_data.imgui_screenspace_texture_position_rect_min[0],
+                        mouse_pos.y - tnb_data.imgui_screenspace_texture_position_rect_min[1],
+                    };
+                    const ratio = @as(f32, @floatFromInt(tnb_data.procedural_texturing_parameters.textureData.exemplar_texture.width)) / @as(f32, @floatFromInt(tnb_data.procedural_texturing_parameters.textureData.exemplar_texture.height));
+                    const normalized_position_mouse_texture_space: Vec2f = .{
+                        position_mouse_texture_space[0] / (tnb_data.imgui_texture_image_size[1] * ratio),
+                        position_mouse_texture_space[1] / tnb_data.imgui_texture_image_size[1],
+                    };
+                    if (normalized_position_mouse_texture_space[0] < 0 or normalized_position_mouse_texture_space[0] > 1 or normalized_position_mouse_texture_space[1] < 0 or normalized_position_mouse_texture_space[1] > 1) {
+                        break :blk false;
+                    }
+                    std.debug.print("Sample {d} associated with mouse position in texture space: ({d}, {d})\n", .{ selected_sample, normalized_position_mouse_texture_space[0], normalized_position_mouse_texture_space[1] });
+                    tnb_data.parameterization_data.samples_texture_position.valuePtr(selected_sample).* = normalized_position_mouse_texture_space;
+                    smpt.app_ctx.point_cloud_store.pointCloudDataUpdated(
+                        tnb_data.parameterization_data.samples.?,
+                        Vec2f,
+                        tnb_data.parameterization_data.samples_texture_position,
+                    );
+                    view.requestRedraw();
+                    break :blk true;
+                }
+            }
+
+            break :blk false;
+        },
+        else => {
+            return false;
+        },
+    };
 }
 
 pub fn draw(m: *Module, view_matrix: Mat4f, projection_matrix: Mat4f) void {
