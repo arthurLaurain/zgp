@@ -72,6 +72,8 @@ pub const ParameterizationData = struct {
     // each triangle of the underlying SurfaceMesh is thus associated with 3 parameterization patches, one for each of the 3 samples of the triangle of the samples SurfaceMesh that contains it
     // for each of these 3 patches, the TriangleUVs data stores the index of the sample along with the UV coordinates of the 3 vertices of the triangle in that patch
     triangle_uvs: SurfaceMesh.FaceData(TriangleUVs) = undefined,
+    // Per vertex, the three sample patches and UV coordinates from an incident triangle.
+    vertex_uvs: SurfaceMesh.VertexData(VertexUV) = undefined,
     // for each face of the underlying SurfaceMesh, the canonical dart used to represent it, so that the vertices of the face can be accessed in a consistent order
     // no matter which dart of the face is used to reach it (initialized in parameterizeSamplePatches)
     triangle_dart: SurfaceMesh.FaceData(SurfaceMesh.Dart) = undefined,
@@ -90,6 +92,37 @@ pub const ParameterizationData = struct {
     hot_reload_parameterization: bool = true, // whether to recompute the parameterization patches and UV coordinates of the underlying SurfaceMesh triangles whenever a sample is added, removed or moved
     selected_sample: ?u32 = null, // the sample that is currently selected by the user, if any
     original_vertex_sample_selected: ?SurfaceMesh.Vertex = null, // the underlying SurfaceMesh vertex to which the selected sample was originally snapped, before it was moved by the user
+
+    pub const VertexUV = struct {
+        samples: [3]u32,
+        uvs: [3]Vec2f,
+        distance_to_boundary: [3]f32,
+
+        pub fn init() VertexUV {
+            return .{
+                .samples = .{ invalid_index, invalid_index, invalid_index },
+                .uvs = .{
+                    vec.zero(Vec2f),
+                    vec.zero(Vec2f),
+                    vec.zero(Vec2f),
+                },
+                .distance_to_boundary = .{ 0.0, 0.0, 0.0 },
+            };
+        }
+
+        pub fn hasSamples(vertex_uv: VertexUV) bool {
+            return vertex_uv.samples[0] != invalid_index or
+                vertex_uv.samples[1] != invalid_index or
+                vertex_uv.samples[2] != invalid_index;
+        }
+
+        pub fn hasAllSamples(vertex_uv: VertexUV) bool {
+            return vertex_uv.samples[0] != invalid_index and
+                vertex_uv.samples[1] != invalid_index and
+                vertex_uv.samples[2] != invalid_index;
+        }
+    };
+
     pub const TriangleUVs = struct {
         samples: [3]u32, // the index of the 3 samples (i.e. patches) that contain the triangle
         uvs: [3][3]Vec2f, // the UV coordinates of the 3 vertices of the triangle in each of the 3 patches
@@ -598,6 +631,7 @@ pub const ParameterizationData = struct {
         if (!pd.uv_computed) {
             pd.triangle_dart = try pd.surface_mesh.addData(.face, SurfaceMesh.Dart, "triangle_dart");
             pd.triangle_uvs = try pd.surface_mesh.addData(.face, TriangleUVs, "triangle_uvs");
+            pd.vertex_uvs, _ = try pd.surface_mesh.getOrAddData(.vertex, VertexUV, "vertex_uvs");
         }
 
         const t = std.Io.Timestamp.now(pd.app_ctx.io, .real);
@@ -891,9 +925,44 @@ pub const ParameterizationData = struct {
             }
         }
 
+        pd.vertex_uvs.data.fill(.init());
+        var face_it = pd.surface_mesh.faceIterator();
+        while (face_it.next()) |face| {
+            const triangle_uvs = pd.triangle_uvs.value(face);
+            const triangle_dart = pd.triangle_dart.value(face);
+            const triangle_vertices = [3]SurfaceMesh.Vertex{
+                pd.surface_mesh.vertex(triangle_dart),
+                pd.surface_mesh.vertex(pd.surface_mesh.phi1(triangle_dart)),
+                pd.surface_mesh.vertex(pd.surface_mesh.phi_1(triangle_dart)),
+            };
+            const triangle_has_all_samples = triangle_uvs.samples[0] != invalid_index and
+                triangle_uvs.samples[1] != invalid_index and
+                triangle_uvs.samples[2] != invalid_index;
+
+            for (triangle_vertices, 0..) |vertex, corner| {
+                var vertex_uv = pd.vertex_uvs.value(vertex);
+                if (vertex_uv.hasAllSamples()) continue;
+                if (vertex_uv.hasSamples() and !triangle_has_all_samples) continue;
+
+                vertex_uv.samples = triangle_uvs.samples;
+                for (0..3) |patch| {
+                    vertex_uv.uvs[patch] = triangle_uvs.uvs[patch][corner];
+                    vertex_uv.distance_to_boundary[patch] = triangle_uvs.distance_to_boundary[patch][corner];
+                }
+                pd.vertex_uvs.valuePtr(vertex).* = vertex_uv;
+            }
+        }
+
+        comptime {
+            if (@sizeOf(VertexUV) != 12 * @sizeOf(u32)) {
+                @compileError("VertexUV must be stored as 12 consecutive 32-bit TBO elements");
+            }
+        }
+
         pd.app_ctx.surface_mesh_store.surfaceMeshCellSetUpdated(pd.surface_mesh, .face, problematic_faces);
         pd.app_ctx.surface_mesh_store.surfaceMeshCellSetUpdated(pd.surface_mesh, .vertex, problematic_vertices);
         pd.app_ctx.surface_mesh_store.surfaceMeshDataUpdated(pd.surface_mesh, .face, TriangleUVs, pd.triangle_uvs);
+        pd.app_ctx.surface_mesh_store.surfaceMeshDataUpdated(pd.surface_mesh, .vertex, VertexUV, pd.vertex_uvs);
         pd.app_ctx.view.requestRedraw();
 
         pd.uv_computed = true;

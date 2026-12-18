@@ -32,7 +32,12 @@ pub fn instance() *ProceduralTexturing {
     return &global_instance.?;
 }
 
-pub const TextureData = struct { exemplar_texture: TEXTURE2D, exemplar_texture_priority: ?TEXTURE2D, exemplar_texture_normal: ?TEXTURE2D, exemplar_texture_roughness: ?TEXTURE2D };
+pub const TextureData = struct {
+    exemplar_texture: TEXTURE2D,
+    exemplar_texture_priority: ?TEXTURE2D,
+    exemplar_texture_normal: ?TEXTURE2D,
+    exemplar_texture_roughness: ?TEXTURE2D,
+};
 
 program: Shader,
 
@@ -59,11 +64,16 @@ tbo_rotation_uniform: c_int = undefined,
 tbo_dir_ref_tile_uniform: c_int = undefined,
 tbo_normal_samples_uniform: c_int = undefined,
 tbo_samples_texture_position_uniform: c_int = undefined,
+tbo_vertex_uvs_uniform: c_int = undefined,
 visu_option_uniform: c_int = undefined,
 visu_sample_uniform: c_int = undefined,
 draw_albedo_focused_patch_uniform: c_int = undefined,
 normal_interpolated_uniform: c_int = undefined,
 footprint_scale_uniform: c_int = undefined,
+ocean_time_uniform: c_int = undefined,
+wave_wavelengths_uniform: c_int = undefined,
+wave_orientations_uniform: c_int = undefined,
+wave_profiles_uniform: c_int = undefined,
 
 position_attrib: VAO.VertexAttribInfo = undefined,
 edge_ref_attrib: VAO.VertexAttribInfo = undefined,
@@ -75,7 +85,11 @@ fn init() !ProceduralTexturing {
         .program = Shader.init(),
     };
 
-    const vertex_shader_source = @embedFile("vs.glsl");
+    const vertex_shader_source = try std.mem.concat(std.heap.page_allocator, u8, &.{
+        @embedFile("ocean.glsl"),
+        "\n",
+        @embedFile("vs.glsl"),
+    });
     const fragment_shader_source = @embedFile("fs.glsl");
 
     try pt.program.setShader(.vertex, vertex_shader_source);
@@ -86,11 +100,15 @@ fn init() !ProceduralTexturing {
     return pt;
 }
 
-pub fn reload(pt: *ProceduralTexturing, vertex_shader_source: []u8, fragment_shader_source: []u8) !void {
-    pt.program = Shader.init();
-    try pt.program.setShader(.vertex, vertex_shader_source);
-    try pt.program.setShader(.fragment, fragment_shader_source);
-    try pt.program.linkProgram();
+pub fn reload(pt: *ProceduralTexturing, vertex_shader_source: []const u8, fragment_shader_source: []const u8) !void {
+    var new_program = Shader.init();
+    errdefer new_program.deinit();
+    try new_program.setShader(.vertex, vertex_shader_source);
+    try new_program.setShader(.fragment, fragment_shader_source);
+    try new_program.linkProgram();
+
+    pt.program.deinit();
+    pt.program = new_program;
     try pt.linkAttributes();
 }
 
@@ -120,8 +138,13 @@ pub fn linkAttributes(pt: *ProceduralTexturing) !void {
     pt.draw_albedo_focused_patch_uniform = gl.GetUniformLocation(pt.program.index, "u_visu_albedo_one_patch");
     pt.tbo_normal_samples_uniform = gl.GetUniformLocation(pt.program.index, "u_normal_samples");
     pt.tbo_samples_texture_position_uniform = gl.GetUniformLocation(pt.program.index, "u_samples_texture_position");
+    pt.tbo_vertex_uvs_uniform = gl.GetUniformLocation(pt.program.index, "u_vertex_uvs");
     pt.normal_interpolated_uniform = gl.GetUniformLocation(pt.program.index, "u_normal_interpolated");
     pt.footprint_scale_uniform = gl.GetUniformLocation(pt.program.index, "u_footprint_scale");
+    pt.ocean_time_uniform = gl.GetUniformLocation(pt.program.index, "u_ocean_time");
+    pt.wave_wavelengths_uniform = gl.GetUniformLocation(pt.program.index, "u_wave_wavelengths[0]");
+    pt.wave_orientations_uniform = gl.GetUniformLocation(pt.program.index, "u_wave_orientations[0]");
+    pt.wave_profiles_uniform = gl.GetUniformLocation(pt.program.index, "u_wave_profiles[0]");
     pt.position_attrib = .{
         .index = @intCast(gl.GetAttribLocation(pt.program.index, "a_position")),
         .size = 3,
@@ -160,9 +183,11 @@ pub const Parameters = struct {
     tbo_dir_ref_tile: TextureBuffer,
     tbo_normal_samples: TextureBuffer,
     tbo_samples_texture_position: TextureBuffer,
+    tbo_vertex_uvs: TextureBuffer,
     vertices_normal_vbo: ?VBO = undefined,
     vertices_position_vbo: ?VBO = undefined,
     face_triangle_uvs: ?VBO = undefined,
+    vertex_uvs_vbo: ?VBO = null,
     corrected_uvs_vbo: ?VBO = undefined,
     edge_ref_vbo: VBO = undefined,
     dir_ref_tile_vbo: VBO = undefined,
@@ -177,6 +202,10 @@ pub const Parameters = struct {
     draw_albedo_for_focused_patch: bool = false,
     normal_interpolated: bool = true,
     footprint_scale: f32 = 1.0,
+    wave_wavelengths: [5]f32 = .{ 15.0, 8.0, 3.0, 0.7, 0.2 },
+    wave_orientations: [5]f32 = .{ 1.5, 1.5, 1.5, 1.5, 1.5 },
+    wave_profiles: [5]f32 = .{ 0.2, 0.15, 0.1, 0.3, 0.4 },
+    ocean_time: f32 = 0.0,
 
     pub fn init() Parameters {
         return .{
@@ -193,6 +222,7 @@ pub const Parameters = struct {
             .tbo_dir_ref_tile = .init(),
             .tbo_normal_samples = .init(),
             .tbo_samples_texture_position = .init(),
+            .tbo_vertex_uvs = .init(),
         };
     }
 
@@ -207,6 +237,7 @@ pub const Parameters = struct {
         p.tbo_triangle_uvs.deinit();
         p.tbo_dir_ref_tile.deinit();
         p.tbo_samples_texture_position.deinit();
+        p.tbo_vertex_uvs.deinit();
         p.textureData.exemplar_texture.deinit();
         p.tbo_corrected_uvs.deinit();
         if (p.textureData.exemplar_texture_normal) |*t| {
@@ -315,6 +346,9 @@ pub const Parameters = struct {
         p.tbo_samples_texture_position.bindBufferToShader(13, p.samples_texture_position_vbo.?.index, gl.RG32F);
         gl.Uniform1i(p.shader.tbo_samples_texture_position_uniform, 13);
 
+        p.tbo_vertex_uvs.bindBufferToShader(14, p.vertex_uvs_vbo.?.index, gl.R32UI);
+        gl.Uniform1i(p.shader.tbo_vertex_uvs_uniform, 14);
+
         gl.Uniform4fv(p.shader.ambiant_color_uniform, 1, @ptrCast(&p.ambiant_color));
         gl.Uniform3fv(p.shader.light_position_uniform, 1, @ptrCast(&p.light_position));
         gl.UniformMatrix4fv(p.shader.view_matrix_uniform, 1, gl.FALSE, @ptrCast(&p.view_matrix));
@@ -328,6 +362,14 @@ pub const Parameters = struct {
         gl.Uniform1i(p.shader.draw_albedo_focused_patch_uniform, @intFromBool(p.draw_albedo_for_focused_patch));
         gl.Uniform1i(p.shader.normal_interpolated_uniform, @intFromBool(p.normal_interpolated));
         gl.Uniform1f(p.shader.footprint_scale_uniform, p.footprint_scale);
+        const ocean_time = if (p.ocean_time == 0.0)
+            @as(f32, @floatFromInt(c.SDL_GetTicks())) * 0.001
+        else
+            p.ocean_time;
+        gl.Uniform1f(p.shader.ocean_time_uniform, ocean_time);
+        gl.Uniform1fv(p.shader.wave_wavelengths_uniform, 5, @ptrCast(&p.wave_wavelengths));
+        gl.Uniform1fv(p.shader.wave_orientations_uniform, 5, @ptrCast(&p.wave_orientations));
+        gl.Uniform1fv(p.shader.wave_profiles_uniform, 5, @ptrCast(&p.wave_profiles));
         gl.BindVertexArray(p.vao.index);
         defer gl.BindVertexArray(0);
         gl.BindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo.index);

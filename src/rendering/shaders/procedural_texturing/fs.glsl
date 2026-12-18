@@ -1,6 +1,8 @@
 
 #define PI 3.141592653
 
+
+
 // Environment
 uniform vec4 u_ambiant_color;
 uniform vec3 u_light_position;
@@ -288,7 +290,6 @@ TriangleUVs loadTriangleUVs(int id_triangle)
     for (int j = 0; j < 3; ++j)
     {
       t.uvs[i * 3 + j].x = uintBitsToFloat(texelFetch(u_triangle_uvs, offset++).r);
-
       t.uvs[i * 3 + j].y = uintBitsToFloat(texelFetch(u_triangle_uvs, offset++).r);
     }
   }

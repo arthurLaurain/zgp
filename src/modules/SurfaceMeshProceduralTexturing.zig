@@ -33,6 +33,7 @@ const TextureBuffer = @import("../rendering/TextureBuffer.zig");
 const SurfaceMeshParameterization = @import("SurfaceMeshParameterization.zig");
 const ParameterizationData = @import("SurfaceMeshParameterization.zig").ParameterizationData;
 const TriangleUVs = @import("SurfaceMeshParameterization.zig").ParameterizationData.TriangleUVs;
+const VertexUV = @import("SurfaceMeshParameterization.zig").ParameterizationData.VertexUV;
 const textureDistorsions = @import("../models/surface/textureDistorsions.zig");
 const VS_SIZE = 4096;
 const FS_SIZE = 32768;
@@ -79,7 +80,7 @@ const TnBData = struct {
         tbd.procedural_texturing_parameters.initFieldTBOBuffer(tbd.parameterization_data.samplesID_per_vertex.data.storage.items.len);
         tbd.vertex_position = vertex_position;
 
-        const s = "squid";
+        const s = "exemplar";
         @memcpy(tbd.exemplar_texture_path[0..s.len], s);
 
         if (!tbd.initialized) {
@@ -289,6 +290,9 @@ pub fn surfaceMeshDataUpdated(
     if (tnb_data.parameterization_data.triangle_uvs.gen() == data_gen) {
         tnb_data.procedural_texturing_parameters.face_triangle_uvs = smpt.app_ctx.surface_mesh_store.dataVBO(.face, TriangleUVs, tnb_data.parameterization_data.triangle_uvs);
     }
+    if (tnb_data.parameterization_data.vertex_uvs.gen() == data_gen) {
+        tnb_data.procedural_texturing_parameters.vertex_uvs_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, VertexUV, tnb_data.parameterization_data.vertex_uvs);
+    }
 }
 
 /// we create a TBO to store a scaling value (f32) for each sample
@@ -353,6 +357,24 @@ fn loadShaderSource(io: std.Io, path: []const u8, buf: []u8) ![:0]u8 {
     return buf[0..file.len :0];
 }
 
+fn reloadProceduralTexturingShader(smpt: *SurfaceMeshProceduralTexturing, parameters: *ProceduralTexturing.Parameters) !void {
+    var buf_vs_source: [VS_SIZE]u8 = undefined;
+    var buf_ocean_source: [16384]u8 = undefined;
+    var buf_fs_source: [FS_SIZE]u8 = undefined;
+
+    const vertex_shader_body = try loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/vs.glsl", &buf_vs_source);
+    const ocean_shader_source = try loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/ocean.glsl", &buf_ocean_source);
+    const vertex_shader_source = try std.mem.concat(std.heap.page_allocator, u8, &.{
+        ocean_shader_source,
+        "\n",
+        vertex_shader_body,
+    });
+    defer std.heap.page_allocator.free(vertex_shader_source);
+    const fragment_shader_source = try loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/fs.glsl", &buf_fs_source);
+
+    try parameters.shader.reload(vertex_shader_source, fragment_shader_source);
+}
+
 pub fn initializeData(smpt: *SurfaceMeshProceduralTexturing, sm: *SurfaceMesh) !void {
     const info = smpt.app_ctx.surface_mesh_store.surfaceMeshInfo(sm);
     const tnb_data = smpt.surface_meshes_data.getPtr(sm).?;
@@ -366,6 +388,7 @@ pub fn initializeData(smpt: *SurfaceMeshProceduralTexturing, sm: *SurfaceMesh) !
 
     const triangle_uvs_data = tnb_data.parameterization_data.triangle_uvs;
     tnb_data.procedural_texturing_parameters.face_triangle_uvs = smpt.app_ctx.surface_mesh_store.dataVBO(.face, TriangleUVs, triangle_uvs_data);
+    tnb_data.procedural_texturing_parameters.vertex_uvs_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, VertexUV, tnb_data.parameterization_data.vertex_uvs);
     tnb_data.procedural_texturing_parameters.dir_ref_tile_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, Vec3f, tnb_data.parameterization_data.ref_direction_per_sample);
     tnb_data.procedural_texturing_parameters.normal_samples_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, Vec3f, tnb_data.parameterization_data.normal_per_sample);
     tnb_data.procedural_texturing_parameters.samples_texture_position_vbo = smpt.app_ctx.point_cloud_store.dataVBO(
@@ -464,14 +487,11 @@ pub fn rightPanel(m: *Module) void {
             smpt.app_ctx.view.requestRedraw();
 
         if (c.ImGui_ButtonEx("Reload shader", c.ImVec2{ .x = c.ImGui_GetContentRegionAvail().x, .y = 0.0 })) {
-            var buf_vs_source: [VS_SIZE]u8 = undefined;
-            var buf_fs_source: [FS_SIZE]u8 = undefined;
-            const vs_source = loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/vs.glsl", &buf_vs_source) catch unreachable;
-            const fs_source = loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/fs.glsl", &buf_fs_source) catch unreachable;
-
-            tnb_data.procedural_texturing_parameters.shader.reload(vs_source, fs_source) catch unreachable;
-
-            smpt.app_ctx.view.requestRedraw();
+            if (reloadProceduralTexturingShader(smpt, &tnb_data.procedural_texturing_parameters)) |_| {
+                smpt.app_ctx.view.requestRedraw();
+            } else |err| {
+                zgp_log.err("Failed to reload procedural texturing shaders: {}", .{err});
+            }
         }
 
         c.ImGui_SeparatorText("Texture options");
@@ -504,6 +524,50 @@ pub fn rightPanel(m: *Module) void {
         }
 
         if (tnb_data.texture_initialized) {
+            c.ImGui_SeparatorText("Ocean waves");
+            var wave_parameters_changed = false;
+            c.ImGui_Text("Time (0 = live)");
+            if (c.ImGui_SliderFloatEx(
+                "Ocean time",
+                &tnb_data.procedural_texturing_parameters.ocean_time,
+                0.0,
+                60.0,
+                "%.2f s",
+                c.ImGuiSliderFlags_None,
+            )) {
+                smpt.app_ctx.view.requestRedraw();
+            }
+            for (0..tnb_data.procedural_texturing_parameters.wave_wavelengths.len) |wave_index| {
+                var wave_label: [32]u8 = undefined;
+                const label = std.fmt.bufPrintSentinel(&wave_label, "Train {d}", .{wave_index + 1}, 0) catch unreachable;
+                c.ImGui_Text(label.ptr);
+                c.ImGui_PushID(label.ptr);
+                if (c.ImGui_SliderFloatEx(
+                    "Wavelength",
+                    &tnb_data.procedural_texturing_parameters.wave_wavelengths[wave_index],
+                    0.01,
+                    50.0,
+                    "%.3f",
+                    c.ImGuiSliderFlags_Logarithmic,
+                )) {
+                    wave_parameters_changed = true;
+                }
+                if (c.ImGui_SliderFloatEx(
+                    "Profile",
+                    &tnb_data.procedural_texturing_parameters.wave_profiles[wave_index],
+                    0.0,
+                    1.0,
+                    "%.3f",
+                    c.ImGuiSliderFlags_None,
+                )) {
+                    wave_parameters_changed = true;
+                }
+                c.ImGui_PopID();
+            }
+            if (wave_parameters_changed) {
+                smpt.app_ctx.view.requestRedraw();
+            }
+
             c.ImGui_Text("Blending mode");
             c.ImGui_PushID("Blending mode");
             if (c.ImGui_BeginCombo("Blending", @tagName(tnb_data.procedural_texturing_parameters.blending_mode), 0)) {
