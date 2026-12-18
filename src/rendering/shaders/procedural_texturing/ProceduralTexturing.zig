@@ -204,7 +204,7 @@ pub const Parameters = struct {
     footprint_scale: f32 = 1.0,
     wave_wavelengths: [5]f32 = .{ 15.0, 8.0, 3.0, 0.7, 0.2 },
     wave_orientations: [5]f32 = .{ 1.5, 1.5, 1.5, 1.5, 1.5 },
-    wave_profiles: [5]f32 = .{ 0.2, 0.15, 0.1, 0.3, 0.4 },
+    wave_profiles: [5]f32 = .{ 0.2, 0.0, 0.0, 0.0, 0.0 },
     ocean_time: f32 = 0.0,
 
     pub fn init() Parameters {

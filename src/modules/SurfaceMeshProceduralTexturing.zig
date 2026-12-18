@@ -242,6 +242,18 @@ pub fn deinit(smpt: *SurfaceMeshProceduralTexturing) void {
     smpt.app_ctx.surface_mesh_store.removeListener(&smpt.module);
 }
 
+pub fn hasAnimatedSurface(smpt: *SurfaceMeshProceduralTexturing) bool {
+    var data_it = smpt.surface_meshes_data.iterator();
+    while (data_it.next()) |entry| {
+        const data = entry.value_ptr;
+        if (data.draw_texture and
+            data.initialized and
+            data.texture_initialized and
+            data.procedural_texturing_parameters.ocean_time == 0.0) return true;
+    }
+    return false;
+}
+
 /// Part of the Module interface.
 /// Update the SurfaceMeshRendererParameters when a standard data of the SurfaceMesh changes.
 pub fn surfaceMeshStdDataChanged(

@@ -255,6 +255,9 @@ pub fn mainUI(app_ctx: *AppContext) !bool {
     // Draw the main view
     // ******************
 
+    if (app_ctx.surface_mesh_procedural_texturing.hasAnimatedSurface()) {
+        app_ctx.view.requestRedraw();
+    }
     app_ctx.view.draw(app_ctx.modules.items);
 
     // ImGui frame initialization
