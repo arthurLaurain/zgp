@@ -67,7 +67,12 @@ mat3 translate(vec2 offset) {
     );
 }
 
-mat3 rotate(float angle) {
+mat2 rotate2D(float theta)
+{
+  return mat2(cos(theta), sin(theta), -sin(theta), cos(theta));
+}
+
+mat3 rotate3D(float angle) {
     float c = cos(angle);
     float s = sin(angle);
     return mat3(
@@ -122,7 +127,7 @@ mat3 waveTransform(control_fields fields, float time) {
         fields.frequency * -fields.speed * time / EXEMPLAR_FREQUENCY,
         0.0
     ))
-        * rotate(fields.orientation)
+        * rotate3D(fields.orientation)
         * scale(vec2(fields.frequency))
         * scale(vec2(1.0 / EXEMPLAR_FREQUENCY));
 }
@@ -168,15 +173,10 @@ vec3 oceanPatchDisplacement(
     vertexFP.fp[1] = make_fp(vertex_uv.uvs[1], vec2(1,0), vec2(0,1));
     vertexFP.fp[2] = make_fp(vertex_uv.uvs[2], vec2(1,0), vec2(0,1));
 
-      vec3 edge_ref_tile[3];
+    vec3 edge_ref_tile[3];
     edge_ref_tile[0] = texelFetch(u_dir_ref_tile, int(vertexFP.samples[0])).rgb;
     edge_ref_tile[1] = texelFetch(u_dir_ref_tile, int(vertexFP.samples[1])).rgb;
     edge_ref_tile[2] = texelFetch(u_dir_ref_tile, int(vertexFP.samples[2])).rgb;
-
-    float angle_per_sample[3];
-    angle_per_sample[0] = 0;
-    angle_per_sample[1] = 0;
-    angle_per_sample[2] = 0;
 
     float w[3];
     float sum_distance = vertexFP.distance_to_boundary[0] + vertexFP.distance_to_boundary[1] + vertexFP.distance_to_boundary[2];
@@ -206,8 +206,10 @@ vec3 oceanPatchDisplacement(
             vec3 normal = normalize(normal_per_sample[i]);
             angle_per_sample[i] = atan(dot(normal, cross(edge_ref_tile[i], interpolated_rotation)), dot(edge_ref_tile[i], interpolated_rotation));
         }
-        mat2 rotation_transform = inverse(rotate(angle_per_sample[i]));
-        vertexFP.fp =  footprint_transform_fp(vertexFP.fp, rotation_transform);
+        mat2 rotation_transform = inverse(rotate2D(angle_per_sample[i]));
+        vertexFP.fp[i].uv = rotation_transform * vertexFP.fp[i].uv;
+        vertexFP.fp[i].dx = rotation_transform * vertexFP.fp[i].dx;
+        vertexFP.fp[i].dy = rotation_transform * vertexFP.fp[i].dy;
     }
 
     for (int i = 0; i < WAVE_TRAINS_COUNT; ++i) {
