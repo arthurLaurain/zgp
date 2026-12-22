@@ -10,6 +10,7 @@ layout(location = 3) in vec3 a_edge_ref;
 uniform samplerBuffer u_vertices_normal;
 uniform usamplerBuffer u_vertex_uvs;
 uniform float u_scale_tex_coords;
+uniform float u_ocean_time;
 
 VertexUV loadVertexUV(int vertex_id) {
     int base = vertex_id * 12;
@@ -38,8 +39,8 @@ out vec3 v_frag_position;
 out float scaling_field;
 out vec3 rotation_field;
 out vec3 edge_ref;
-out vec3 vertex_normal;
-
+smooth out vec3 vertex_normal;
+out vec3 debug_vs;
 void main()
 {
     int id_vertex = gl_VertexID;
@@ -71,5 +72,6 @@ void main()
     rotation_field = a_rotation_field;
     edge_ref = normalize(a_edge_ref).xyz;
     vertex_normal = N;
+    debug_vs = vec3(vertex_uv.samples[0], vertex_uv.samples[1], vertex_uv.samples[2]);
     gl_Position = u_projection_matrix * view_pos;
 }

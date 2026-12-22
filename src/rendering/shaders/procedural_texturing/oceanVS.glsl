@@ -4,7 +4,6 @@ const float OCEAN_GRAVITY = 9.81;
 const float EXEMPLAR_FREQUENCY = 10.0;
 
 uniform sampler2D u_exemplar_texture;
-uniform float u_ocean_time;
 uniform float u_wave_wavelengths[WAVE_TRAINS_COUNT];
 uniform float u_wave_orientations[WAVE_TRAINS_COUNT];
 uniform float u_wave_profiles[WAVE_TRAINS_COUNT];
@@ -203,8 +202,8 @@ vec3 oceanPatchDisplacement(
     {
         if (length(interpolated_rotation) > 0.)
         {
-            vec3 normal = normalize(normal_per_sample[i]);
-            angle_per_sample[i] = atan(dot(normal, cross(edge_ref_tile[i], interpolated_rotation)), dot(edge_ref_tile[i], interpolated_rotation));
+            vec3 normal_sample = normalize(normal_per_sample[i]);
+            angle_per_sample[i] = atan(dot(normal_sample, cross(edge_ref_tile[i], interpolated_rotation)), dot(edge_ref_tile[i], interpolated_rotation));
         }
         mat2 rotation_transform = inverse(rotate2D(angle_per_sample[i]));
         vertexFP.fp[i].uv = rotation_transform * vertexFP.fp[i].uv;

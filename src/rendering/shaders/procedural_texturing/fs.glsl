@@ -6,6 +6,7 @@
 // Environment
 uniform vec4 u_ambiant_color;
 uniform vec3 u_light_position;
+uniform float u_ocean_time;
 
 // Camera
 uniform mat4 u_view_matrix;
@@ -25,7 +26,6 @@ uniform bool u_visu_albedo_one_patch;
 uniform bool u_normal_interpolated;
 
 // Texture exemple
-uniform sampler2D u_exemplar_texture;
 uniform sampler2D u_exemplar_texture_priority;
 uniform sampler2D u_exemplar_texture_normal;
 uniform sampler2D u_exemplar_texture_roughness;
@@ -46,7 +46,8 @@ in vec3 edge_ref;
 in vec3 v_frag_position;
 in float scaling_field;
 in vec3 rotation_field;
-in vec3 vertex_normal;
+smooth in vec3 vertex_normal;
+in vec3 debug_vs;
 
 // output
 out vec4 f_color;
@@ -58,9 +59,6 @@ uniform samplerBuffer u_vertices_normal;
 uniform usamplerBuffer u_triangle_uvs;
 uniform samplerBuffer u_corrected_uvs;
 uniform samplerBuffer u_scaling_tile;
-uniform samplerBuffer u_rotation_tile;
-uniform samplerBuffer u_dir_ref_tile;
-uniform samplerBuffer u_normal_samples;
 uniform samplerBuffer u_samples_texture_position;
 
 ////////////////////////////////////// PBR Rendering //////////////////////////////////////
@@ -500,7 +498,61 @@ void main() {
   }
   else
   {
-    result = vec4(albedo * lambert_term, 1.);
+    FragmentUV fragmentUV;
+    for (int i = 0; i < 3; ++i) {
+      fragmentUV.samples[i] = triangleUVs.samples[i];
+      fragmentUV.uvs[i] = uv_sample[i];
+      fragmentUV.distance_to_boundary[i] = distance_sample[i];
+    }
+    vec3 ocean_normal = normalize((u_view_matrix * vec4(vertex_normal, 0.0)).xyz);
+    vec3 view_edge_ref = (u_view_matrix * vec4(edge_ref, 0.0)).xyz;
+    mat3 ocean_tbn = compute_TBN(ocean_normal, view_edge_ref);
+    vec3 slopeSigma = oceanSlopeSigma(
+      fragmentUV,
+      exp2(u_footprint_scale - 1.0),
+      u_ocean_time
+    );
+    vec3 albedo = vec3(0.0, 0.098, 0.161);
+    mat3 godot_tbn = mat3(ocean_tbn[0], ocean_tbn[2], ocean_tbn[1]);
+    vec3 local_ocean_normal = normalize(vec3(slopeSigma.x, 1.0, -slopeSigma.y));
+    vec3 mixmax_normal = normalize(godot_tbn * local_ocean_normal);
+    float roughness = 0.1 + slopeSigma.z;
+
+    // We work in camera space
+    vec3 lightColor = vec3(1.);
+    vec3 P = v_frag_position;
+    vec3 V = normalize(-P);
+    vec3 H = normalize(V + L);
+    float NdotV = max(dot(mixmax_normal, V), 0.0);
+    float NdotL = max(dot(mixmax_normal, L), 0.0);
+
+    // Micro-facets distribution
+    float a = max(roughness, 0.045);
+    a = a * a;
+    float D = DistributionGGX(mixmax_normal, H, a);
+
+    // Self shadowing approximation
+    float k = (roughness + 1.0);
+    k = (k * k) / 8.0;
+
+    float G = GeometrySmith(mixmax_normal, V, L, k);
+    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), vec3(0.04));
+
+    // Specular reflection Cook-Torrance
+    vec3 numerator = D * G * F;
+    float denominator = max(4.0 * NdotV * NdotL, 0.001);
+    vec3 specular = numerator / denominator;
+
+    vec3 kS = F;
+    vec3 kD = vec3(1.0) - kS;
+
+    vec3 diffuse = kD * albedo / PI;
+
+    vec3 Lo = (diffuse + specular) * lightColor * NdotL * 2.5;
+    // TODO replace by cube map
+    vec3 ambiant = u_ambiant_color.rgb;
+
+    result = vec4(ambiant + Lo, 1.);
   }
 
   switch (u_visu_option)
@@ -545,6 +597,9 @@ void main() {
     // Fragment normalized rotation angle
     case 9:
     f_color = vec4(interpolated_rotation, 1);
+    break;
+    case 10:
+    f_color = vec4(debug_vs,1);
     break;
   }
 }

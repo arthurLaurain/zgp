@@ -35,7 +35,7 @@ const ParameterizationData = @import("SurfaceMeshParameterization.zig").Paramete
 const TriangleUVs = @import("SurfaceMeshParameterization.zig").ParameterizationData.TriangleUVs;
 const VertexUV = @import("SurfaceMeshParameterization.zig").ParameterizationData.VertexUV;
 const textureDistorsions = @import("../models/surface/textureDistorsions.zig");
-const VS_SIZE = 4096;
+const VS_SIZE = 8192;
 const FS_SIZE = 32768;
 const EXEMPLAR_TEXTURE_PATH_SIZE = 128;
 
@@ -52,6 +52,7 @@ const tnb_visu_option = enum {
     SampleNormal,
     FragmentScalingValue,
     FragmentRotationAngle,
+    DebugVS,
 };
 
 const TnBData = struct {
@@ -268,7 +269,7 @@ pub fn surfaceMeshStdDataChanged(
             if (maybe_vertex_position) |vertex_position| {
 
                 // if TnB data is not initialized, we save the vertex position VBO in the module to properly assign it at the parameters init
-                const position_vbo: VBO = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, Vec3f, vertex_position);
+                const position_vbo: VBO = smpt.app_ctx.surface_mesh_store.dataVBO(vertex_position.gen());
                 if (p.initialized) {
                     p.procedural_texturing_parameters.setVertexAttribArray(.position, position_vbo, 0, 0);
                 } else p.position_vbo = position_vbo;
@@ -279,7 +280,7 @@ pub fn surfaceMeshStdDataChanged(
         .vertex_normal => |maybe_vertex_normal| {
             if (maybe_vertex_normal) |vertex_normal| {
                 // if TnB data is not initialized, we save the normal position VBO in the module to properly assign it at the parameters init
-                const normal_vbo: VBO = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, Vec3f, vertex_normal);
+                const normal_vbo: VBO = smpt.app_ctx.surface_mesh_store.dataVBO(vertex_normal.gen());
                 if (p.initialized) {
                     p.procedural_texturing_parameters.vertices_normal_vbo = normal_vbo;
                 } else p.normal_vbo = normal_vbo;
@@ -299,11 +300,11 @@ pub fn surfaceMeshDataUpdated(
 ) void {
     const smpt: *SurfaceMeshProceduralTexturing = @alignCast(@fieldParentPtr("module", m));
     const tnb_data = smpt.surface_meshes_data.getPtr(surface_mesh) orelse return;
-    if (tnb_data.parameterization_data.triangle_uvs.gen() == data_gen) {
-        tnb_data.procedural_texturing_parameters.face_triangle_uvs = smpt.app_ctx.surface_mesh_store.dataVBO(.face, TriangleUVs, tnb_data.parameterization_data.triangle_uvs);
+    if (tnb_data.parameterization_data.uv_computed and tnb_data.parameterization_data.triangle_uvs.gen() == data_gen) {
+        tnb_data.procedural_texturing_parameters.face_triangle_uvs = smpt.app_ctx.surface_mesh_store.dataVBO(tnb_data.parameterization_data.triangle_uvs.gen());
     }
     if (tnb_data.parameterization_data.vertex_uvs.gen() == data_gen) {
-        tnb_data.procedural_texturing_parameters.vertex_uvs_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, VertexUV, tnb_data.parameterization_data.vertex_uvs);
+        tnb_data.procedural_texturing_parameters.vertex_uvs_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(tnb_data.parameterization_data.vertex_uvs.gen());
     }
 }
 
@@ -354,7 +355,7 @@ fn setSurfaceMeshVectorData(smpt: *SurfaceMeshProceduralTexturing, surface_mesh:
     const p = smpt.surface_meshes_data.getPtr(surface_mesh) orelse return;
     if (vertex_vector) |v| {
         p.vertex_ref_edge_vec = vertex_vector;
-        const vector_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, Vec3f, v);
+        const vector_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(v.gen());
         p.procedural_texturing_parameters.setVertexAttribArray(.edge_ref, vector_vbo, 0, 0);
         p.procedural_texturing_parameters.edge_ref_vbo = vector_vbo;
         smpt.app_ctx.view.requestRedraw();
@@ -371,18 +372,26 @@ fn loadShaderSource(io: std.Io, path: []const u8, buf: []u8) ![:0]u8 {
 
 fn reloadProceduralTexturingShader(smpt: *SurfaceMeshProceduralTexturing, parameters: *ProceduralTexturing.Parameters) !void {
     var buf_vs_source: [VS_SIZE]u8 = undefined;
-    var buf_ocean_source: [16384]u8 = undefined;
+    var buf_ocean_source_vs: [VS_SIZE]u8 = undefined;
+    var buf_ocean_source_fs: [FS_SIZE]u8 = undefined;
     var buf_fs_source: [FS_SIZE]u8 = undefined;
 
     const vertex_shader_body = try loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/vs.glsl", &buf_vs_source);
-    const ocean_shader_source = try loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/ocean.glsl", &buf_ocean_source);
+    const ocean_vs_shader_source = try loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/oceanVS.glsl", &buf_ocean_source_vs);
+    const ocean_fs_shader_source = try loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/oceanFS.glsl", &buf_ocean_source_fs);
+    const fragment_shader_body = try loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/fs.glsl", &buf_fs_source);
     const vertex_shader_source = try std.mem.concat(std.heap.page_allocator, u8, &.{
-        ocean_shader_source,
+        ocean_vs_shader_source,
         "\n",
         vertex_shader_body,
     });
     defer std.heap.page_allocator.free(vertex_shader_source);
-    const fragment_shader_source = try loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/fs.glsl", &buf_fs_source);
+    const fragment_shader_source = try std.mem.concat(std.heap.page_allocator, u8, &.{
+        ocean_fs_shader_source,
+        "\n",
+        fragment_shader_body,
+    });
+    defer std.heap.page_allocator.free(fragment_shader_source);
 
     try parameters.shader.reload(vertex_shader_source, fragment_shader_source);
 }
@@ -399,14 +408,11 @@ pub fn initializeData(smpt: *SurfaceMeshProceduralTexturing, sm: *SurfaceMesh) !
     tnb_data.procedural_texturing_parameters.vertices_normal_vbo = tnb_data.normal_vbo.?;
 
     const triangle_uvs_data = tnb_data.parameterization_data.triangle_uvs;
-    tnb_data.procedural_texturing_parameters.face_triangle_uvs = smpt.app_ctx.surface_mesh_store.dataVBO(.face, TriangleUVs, triangle_uvs_data);
-    tnb_data.procedural_texturing_parameters.vertex_uvs_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, VertexUV, tnb_data.parameterization_data.vertex_uvs);
-    tnb_data.procedural_texturing_parameters.dir_ref_tile_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, Vec3f, tnb_data.parameterization_data.ref_direction_per_sample);
-    tnb_data.procedural_texturing_parameters.normal_samples_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.vertex, Vec3f, tnb_data.parameterization_data.normal_per_sample);
-    tnb_data.procedural_texturing_parameters.samples_texture_position_vbo = smpt.app_ctx.point_cloud_store.dataVBO(
-        Vec2f,
-        tnb_data.parameterization_data.samples_texture_position,
-    );
+    tnb_data.procedural_texturing_parameters.vertex_uvs_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(tnb_data.parameterization_data.vertex_uvs.gen());
+    tnb_data.procedural_texturing_parameters.face_triangle_uvs = smpt.app_ctx.surface_mesh_store.dataVBO(triangle_uvs_data.gen());
+    tnb_data.procedural_texturing_parameters.dir_ref_tile_vbo = smpt.app_ctx.point_cloud_store.dataVBO(tnb_data.parameterization_data.ref_direction_per_sample.gen());
+    tnb_data.procedural_texturing_parameters.normal_samples_vbo = smpt.app_ctx.point_cloud_store.dataVBO(tnb_data.parameterization_data.normal_per_sample.gen());
+    tnb_data.procedural_texturing_parameters.samples_texture_position_vbo = smpt.app_ctx.point_cloud_store.dataVBO(tnb_data.parameterization_data.samples_texture_position.gen());
 }
 
 pub fn initializeTexture(smpt: *SurfaceMeshProceduralTexturing, sm: *SurfaceMesh) !void {
@@ -420,8 +426,8 @@ pub fn initializeTexture(smpt: *SurfaceMeshProceduralTexturing, sm: *SurfaceMesh
     const p = &[_]Texture2D.Parameter{
         .{ .name = gl.TEXTURE_WRAP_S, .value = gl.REPEAT },
         .{ .name = gl.TEXTURE_WRAP_T, .value = gl.REPEAT },
-        .{ .name = gl.TEXTURE_MIN_FILTER, .value = gl.NEAREST_MIPMAP_LINEAR },
-        .{ .name = gl.TEXTURE_MAG_FILTER, .value = gl.NEAREST_MIPMAP_LINEAR },
+        .{ .name = gl.TEXTURE_MIN_FILTER, .value = gl.LINEAR_MIPMAP_LINEAR },
+        .{ .name = gl.TEXTURE_MAG_FILTER, .value = gl.LINEAR },
     };
 
     var path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}.png", .{path_str}, 0) catch return error.TexturePathTooLong;
@@ -454,6 +460,9 @@ pub fn initializeTexture(smpt: *SurfaceMeshProceduralTexturing, sm: *SurfaceMesh
             std.log.debug("{s}\n", .{path});
             texData.exemplar_texture_roughness = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator);
         }
+        path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/profile.exr", .{}, 0) catch return error.TexturePathTooLong;
+        texData.profile_map = Texture2D.loadFromFile(path, p, smpt.app_ctx.allocator) orelse return error.ProfileMapTextureMissing;
+        tnb_data.texture_initialized = true;
         tnb_data.procedural_texturing_parameters.textureData = texData;
         smpt.app_ctx.view.requestRedraw();
     } else {
@@ -521,7 +530,8 @@ pub fn rightPanel(m: *Module) void {
                 // Solve for continuous per-patch UVs once when enabling compensation, then upload them for rendering.
                 var ibo = smpt.app_ctx.surface_mesh_store.primitiveIBO(sm, .triangles);
                 const corrected_uvs = textureDistorsions.computeCorrectedTextureUVs(smpt.app_ctx.allocator, smpt.app_ctx.io, sm, info.std_datas.vertex_position.?, &ibo, tnb_data.parameterization_data.triangle_uvs);
-                tnb_data.procedural_texturing_parameters.corrected_uvs_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(.face, [3][3]Vec2f, corrected_uvs);
+                tnb_data.procedural_texturing_parameters.corrected_uvs_vbo = smpt.app_ctx.surface_mesh_store.dataVBO(corrected_uvs.gen());
+                smpt.app_ctx.surface_mesh_store.syncDataVBO(.face, [3][3]Vec2f, corrected_uvs);
             }
             smpt.app_ctx.view.requestRedraw();
         }
@@ -770,7 +780,7 @@ pub fn rightPanel(m: *Module) void {
                 .unchanged => {},
                 .cleared => {
                     tnb_data.scaling_fieldData = null;
-                    tnb_data.procedural_texturing_parameters.tbo_scaling_tile.clearBuffer(gl.R32F, gl.RED, gl.FLOAT);
+                    tnb_data.procedural_texturing_parameters.tbo_scaling_tile.clearBuffer();
                     smpt.app_ctx.view.requestRedraw();
                 },
                 .changed => |field| {
@@ -794,7 +804,7 @@ pub fn rightPanel(m: *Module) void {
                 .unchanged => {},
                 .cleared => {
                     tnb_data.rotation_fieldData = null;
-                    tnb_data.procedural_texturing_parameters.tbo_rotation_tile.clearBuffer(gl.RGB32F, gl.RGB, gl.FLOAT);
+                    tnb_data.procedural_texturing_parameters.tbo_rotation_tile.clearBuffer();
                     smpt.app_ctx.view.requestRedraw();
                 },
                 .changed => |field| {
@@ -864,7 +874,18 @@ pub fn draw(m: *Module, view_matrix: Mat4f, projection_matrix: Mat4f) void {
         const sm = entry.value_ptr.*;
 
         const p = smpt.surface_meshes_data.getPtr(sm).?;
-        if (p.draw_texture and p.initialized and p.texture_initialized) {
+        const pd = p.parameterization_data;
+        if (p.draw_texture and p.initialized and p.texture_initialized and pd.uv_computed) {
+            const store = &smpt.app_ctx.surface_mesh_store;
+            const attrs = &store.surfaceMeshInfo(sm).std_datas;
+            store.syncDataVBO(.vertex, Vec3f, attrs.vertex_position orelse continue);
+            store.syncDataVBO(.vertex, Vec3f, attrs.vertex_normal orelse continue);
+            store.syncDataVBO(.vertex, Vec3f, p.vertex_ref_edge_vec orelse continue);
+            store.syncDataVBO(.vertex, VertexUV, pd.vertex_uvs);
+            store.syncDataVBO(.face, TriangleUVs, pd.triangle_uvs);
+            smpt.app_ctx.point_cloud_store.syncDataVBO(Vec3f, pd.ref_direction_per_sample);
+            smpt.app_ctx.point_cloud_store.syncDataVBO(Vec3f, pd.normal_per_sample);
+            smpt.app_ctx.point_cloud_store.syncDataVBO(Vec2f, pd.samples_texture_position);
             p.procedural_texturing_parameters.view_matrix = @bitCast(view_matrix);
             p.procedural_texturing_parameters.projection_matrix = @bitCast(projection_matrix);
             p.procedural_texturing_parameters.draw(smpt.app_ctx.surface_mesh_store.primitiveIBO(sm, .triangles));

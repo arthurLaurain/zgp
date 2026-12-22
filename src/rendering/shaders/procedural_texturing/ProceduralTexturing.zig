@@ -37,6 +37,7 @@ pub const TextureData = struct {
     exemplar_texture_priority: ?TEXTURE2D,
     exemplar_texture_normal: ?TEXTURE2D,
     exemplar_texture_roughness: ?TEXTURE2D,
+    profile_map: TEXTURE2D,
 };
 
 program: Shader,
@@ -50,6 +51,7 @@ exemplar_texture_uniform: c_int = undefined,
 exemplar_texture_priority_uniform: c_int = undefined,
 exemplar_texture_normal_uniform: c_int = undefined,
 exemplar_texture_roughness_uniform: c_int = undefined,
+profile_map_uniform: c_int = undefined,
 scale_tex_coords_uniform: c_int = undefined,
 compensate_distorsions_uniform: c_int = undefined,
 micro_priority_uniform: c_int = undefined,
@@ -86,11 +88,17 @@ fn init() !ProceduralTexturing {
     };
 
     const vertex_shader_source = try std.mem.concat(std.heap.page_allocator, u8, &.{
-        @embedFile("ocean.glsl"),
+        @embedFile("oceanVS.glsl"),
         "\n",
         @embedFile("vs.glsl"),
     });
-    const fragment_shader_source = @embedFile("fs.glsl");
+    defer std.heap.page_allocator.free(vertex_shader_source);
+    const fragment_shader_source = try std.mem.concat(std.heap.page_allocator, u8, &.{
+        @embedFile("oceanFS.glsl"),
+        "\n",
+        @embedFile("fs.glsl"),
+    });
+    defer std.heap.page_allocator.free(fragment_shader_source);
 
     try pt.program.setShader(.vertex, vertex_shader_source);
     try pt.program.setShader(.fragment, fragment_shader_source);
@@ -121,6 +129,7 @@ pub fn linkAttributes(pt: *ProceduralTexturing) !void {
     pt.exemplar_texture_priority_uniform = gl.GetUniformLocation(pt.program.index, "u_exemplar_texture_priority");
     pt.exemplar_texture_normal_uniform = gl.GetUniformLocation(pt.program.index, "u_exemplar_texture_normal");
     pt.exemplar_texture_roughness_uniform = gl.GetUniformLocation(pt.program.index, "u_exemplar_texture_roughness");
+    pt.profile_map_uniform = gl.GetUniformLocation(pt.program.index, "profile_map");
     pt.scale_tex_coords_uniform = gl.GetUniformLocation(pt.program.index, "u_scale_tex_coords");
     pt.compensate_distorsions_uniform = gl.GetUniformLocation(pt.program.index, "u_compensate_distorsions");
     pt.micro_priority_uniform = gl.GetUniformLocation(pt.program.index, "u_micro_priority");
@@ -249,6 +258,7 @@ pub const Parameters = struct {
         if (p.textureData.exemplar_texture_roughness) |*t| {
             t.deinit();
         }
+        p.textureData.profile_map.deinit();
         p.shader.deinit();
         p.edge_ref_vbo.deinit();
         p.tbo_normal_samples.deinit();
@@ -270,8 +280,8 @@ pub const Parameters = struct {
     }
 
     pub fn initFieldTBOBuffer(p: *Parameters, size: usize) void {
-        p.tbo_scaling_tile.bufferMemoryAllocation(@intCast(size * @sizeOf(f32)), gl.R32F, gl.RED, gl.FLOAT);
-        p.tbo_rotation_tile.bufferMemoryAllocation(@intCast(size * @sizeOf(Vec3f)), gl.RGB32F, gl.RGB, gl.FLOAT);
+        p.tbo_scaling_tile.bufferMemoryAllocation(size * @sizeOf(f32), gl.R32F);
+        p.tbo_rotation_tile.bufferMemoryAllocation(size * @sizeOf(Vec3f), gl.RGB32F);
     }
 
     pub fn updateFieldTBO(tbo: TextureBuffer, cells: std.ArrayList(SurfaceMesh.Cell), samplesID_per_vertex: SurfaceMesh.CellData(.vertex, i32), field_datatype: type, field: SurfaceMesh.CellData(.vertex, field_datatype)) void {
@@ -348,6 +358,10 @@ pub const Parameters = struct {
 
         p.tbo_vertex_uvs.bindBufferToShader(14, p.vertex_uvs_vbo.?.index, gl.R32UI);
         gl.Uniform1i(p.shader.tbo_vertex_uvs_uniform, 14);
+
+        gl.ActiveTexture(gl.TEXTURE0 + 15);
+        gl.BindTexture(gl.TEXTURE_2D, p.textureData.profile_map.index);
+        gl.Uniform1i(p.shader.profile_map_uniform, 15);
 
         gl.Uniform4fv(p.shader.ambiant_color_uniform, 1, @ptrCast(&p.ambiant_color));
         gl.Uniform3fv(p.shader.light_position_uniform, 1, @ptrCast(&p.light_position));
