@@ -35,6 +35,7 @@ const ParameterizationData = @import("SurfaceMeshParameterization.zig").Paramete
 const TriangleUVs = @import("SurfaceMeshParameterization.zig").ParameterizationData.TriangleUVs;
 const VertexUV = @import("SurfaceMeshParameterization.zig").ParameterizationData.VertexUV;
 const textureDistorsions = @import("../models/surface/textureDistorsions.zig");
+const length = @import("../models/surface/length.zig");
 const VS_SIZE = 8192;
 const FS_SIZE = 32768;
 const EXEMPLAR_TEXTURE_PATH_SIZE = 128;
@@ -53,6 +54,7 @@ const tnb_visu_option = enum {
     FragmentScalingValue,
     FragmentRotationAngle,
     DebugVS,
+    Absorption,
 };
 
 const TnBData = struct {
@@ -70,6 +72,7 @@ const TnBData = struct {
     draw_texture: bool = true,
     initialized: bool = false,
     exemplar_texture_path: [EXEMPLAR_TEXTURE_PATH_SIZE]u8 = @splat(0),
+    environment_map_path: [EXEMPLAR_TEXTURE_PATH_SIZE]u8 = @splat(0),
     current_visu_option: tnb_visu_option = .TnB,
     current_focus_sample: u32 = 1,
     imgui_texture_visible: bool = false,
@@ -90,6 +93,7 @@ const TnBData = struct {
         }
         try tbd.computeVertexRefDarts();
         try tbd.computeVertexRefEdgesVec();
+        tbd.computeVertexSpacing();
         tbd.initialized = true;
     }
 
@@ -118,6 +122,18 @@ const TnBData = struct {
             const pos_b = tbd.vertex_position.?.value(tbd.surface_mesh.vertex(dart_b));
             tbd.vertex_ref_edge_vec.?.valuePtr(v).* = vec.normalized(vec.sub(pos_b, pos_a));
         }
+    }
+
+    /// Typical distance between two neighbouring vertices. The vertex shader uses it to fade out the waves
+    /// that are too short for the mesh. A harmonic mean is not affected by a few very long edges.
+    fn computeVertexSpacing(tbd: *TnBData) void {
+        var inverse_length_sum: f32 = 0.0;
+        var e_it = tbd.surface_mesh.edgeIterator();
+        while (e_it.next()) |e| {
+            inverse_length_sum += 1.0 / length.edgeLength(tbd.surface_mesh, e, tbd.vertex_position.?);
+        }
+        const nb_edges: f32 = @floatFromInt(tbd.surface_mesh.nbCells(.edge));
+        tbd.procedural_texturing_parameters.vertex_spacing = nb_edges / inverse_length_sum;
     }
 };
 
@@ -372,22 +388,22 @@ fn loadShaderSource(io: std.Io, path: []const u8, buf: []u8) ![:0]u8 {
 
 fn reloadProceduralTexturingShader(smpt: *SurfaceMeshProceduralTexturing, parameters: *ProceduralTexturing.Parameters) !void {
     var buf_vs_source: [VS_SIZE]u8 = undefined;
-    var buf_ocean_source_vs: [VS_SIZE]u8 = undefined;
-    var buf_ocean_source_fs: [FS_SIZE]u8 = undefined;
+    var buf_ocean_source: [FS_SIZE]u8 = undefined;
     var buf_fs_source: [FS_SIZE]u8 = undefined;
 
     const vertex_shader_body = try loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/vs.glsl", &buf_vs_source);
-    const ocean_vs_shader_source = try loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/oceanVS.glsl", &buf_ocean_source_vs);
-    const ocean_fs_shader_source = try loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/oceanFS.glsl", &buf_ocean_source_fs);
+    const ocean_source = try loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/ocean.glsl", &buf_ocean_source);
     const fragment_shader_body = try loadShaderSource(smpt.app_ctx.io, "src/rendering/shaders/procedural_texturing/fs.glsl", &buf_fs_source);
     const vertex_shader_source = try std.mem.concat(std.heap.page_allocator, u8, &.{
-        ocean_vs_shader_source,
+        "#define OCEAN_VERTEX_STAGE\n",
+        ocean_source,
         "\n",
         vertex_shader_body,
     });
     defer std.heap.page_allocator.free(vertex_shader_source);
     const fragment_shader_source = try std.mem.concat(std.heap.page_allocator, u8, &.{
-        ocean_fs_shader_source,
+        "#define OCEAN_FRAGMENT_STAGE\n",
+        ocean_source,
         "\n",
         fragment_shader_body,
     });
@@ -472,6 +488,35 @@ pub fn initializeTexture(smpt: *SurfaceMeshProceduralTexturing, sm: *SurfaceMesh
     zgp_log.info("Texture initialized in {d:.3}ms", .{elapsed / std.time.ns_per_ms});
 }
 
+/// Load the equirectangular image src/utils/textures/<name>.exr (or .png) and use it for the reflections.
+pub fn loadEnvironmentMap(smpt: *SurfaceMeshProceduralTexturing, sm: *SurfaceMesh) !void {
+    const tnb_data = smpt.surface_meshes_data.getPtr(sm).?;
+    const name = std.mem.sliceTo(&tnb_data.environment_map_path, 0);
+    const parameters = &[_]Texture2D.Parameter{
+        .{ .name = gl.TEXTURE_WRAP_S, .value = gl.REPEAT },
+        .{ .name = gl.TEXTURE_WRAP_T, .value = gl.CLAMP_TO_EDGE },
+        .{ .name = gl.TEXTURE_MIN_FILTER, .value = gl.LINEAR_MIPMAP_LINEAR },
+        .{ .name = gl.TEXTURE_MAG_FILTER, .value = gl.LINEAR },
+    };
+    inline for (.{ "exr", "png" }) |extension| {
+        var path_buffer: [EXEMPLAR_TEXTURE_PATH_SIZE + 32]u8 = undefined;
+        const path = std.fmt.bufPrintSentinel(&path_buffer, "src/utils/textures/{s}." ++ extension, .{name}, 0) catch return error.TexturePathTooLong;
+        if (Texture2D.loadFromFile(path, parameters, smpt.app_ctx.allocator)) |loaded| {
+            var texture = loaded;
+            // A missing EXR file gives an empty texture
+            if (texture.width > 0) {
+                const p = &tnb_data.procedural_texturing_parameters;
+                if (p.environment_map) |*previous| previous.deinit();
+                p.environment_map = texture;
+                smpt.app_ctx.view.requestRedraw();
+                return;
+            }
+            texture.deinit();
+        }
+    }
+    return error.EnvironmentMapMissing;
+}
+
 /// Describe the right-click menu interface.
 pub fn rightPanel(m: *Module) void {
     const smpt: *SurfaceMeshProceduralTexturing = @alignCast(@fieldParentPtr("module", m));
@@ -549,14 +594,10 @@ pub fn rightPanel(m: *Module) void {
             c.ImGui_SeparatorText("Ocean waves");
             var wave_parameters_changed = false;
             c.ImGui_Text("Time (0 = live)");
-            if (c.ImGui_SliderFloatEx(
-                "Ocean time",
-                &tnb_data.procedural_texturing_parameters.ocean_time,
-                0.0,
-                60.0,
-                "%.2f s",
-                c.ImGuiSliderFlags_None,
-            )) {
+            if (c.ImGui_SliderFloat("Ocean time", &tnb_data.procedural_texturing_parameters.ocean_time, 0.0, 60.0)) {
+                smpt.app_ctx.view.requestRedraw();
+            }
+            if (c.ImGui_SliderFloat("Time scale", &tnb_data.procedural_texturing_parameters.ocean_time_scale, 0.01, 1.0)) {
                 smpt.app_ctx.view.requestRedraw();
             }
             for (0..tnb_data.procedural_texturing_parameters.wave_wavelengths.len) |wave_index| {
@@ -588,6 +629,24 @@ pub fn rightPanel(m: *Module) void {
             }
             if (wave_parameters_changed) {
                 smpt.app_ctx.view.requestRedraw();
+            }
+
+            c.ImGui_SeparatorText("Water");
+            c.ImGui_Text("Absorption (1 / world unit)");
+            c.ImGui_PushID("Absorption");
+            if (c.ImGui_SliderFloatEx("", &tnb_data.procedural_texturing_parameters.absorption, 0.01, 100.0, "%.3f", c.ImGuiSliderFlags_Logarithmic)) {
+                smpt.app_ctx.view.requestRedraw();
+            }
+            c.ImGui_PopID();
+            if (c.ImGui_Checkbox("Show environment", &tnb_data.procedural_texturing_parameters.show_environment)) {
+                smpt.app_ctx.view.requestRedraw();
+            }
+            c.ImGui_Text("Environment map path");
+            c.ImGui_PushID("Environment map path");
+            _ = c.ImGui_InputText("", &tnb_data.environment_map_path, EXEMPLAR_TEXTURE_PATH_SIZE, 0);
+            c.ImGui_PopID();
+            if (c.ImGui_Button("Load environment map")) {
+                smpt.loadEnvironmentMap(sm) catch |err| zgp_log.err("Failed to load environment map: {}", .{err});
             }
 
             c.ImGui_Text("Blending mode");

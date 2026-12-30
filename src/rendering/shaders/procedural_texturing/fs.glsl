@@ -6,14 +6,12 @@
 // Environment
 uniform vec4 u_ambiant_color;
 uniform vec3 u_light_position;
-uniform float u_ocean_time;
 
 // Camera
 uniform mat4 u_view_matrix;
 uniform vec2 u_minmax_energy;
 
 // Texture options
-uniform float u_scale_tex_coords;
 uniform bool u_compensate_distorsions;
 uniform float u_micro_priority;
 uniform int u_blending_mode;
@@ -32,6 +30,14 @@ uniform sampler2D u_exemplar_texture_roughness;
 
 // Footprint options
 uniform float u_footprint_scale;
+
+// Water transparency and reflection
+uniform mat4 u_projection_matrix;
+uniform sampler2D u_thickness_texture; // R: distance travelled inside the mesh, G: exits - entries along the ray
+uniform sampler2D u_environment_map;   // equirectangular (longitude, latitude), y axis up
+uniform bool u_has_environment_map;
+uniform float u_absorption;            // Beer-Lambert coefficient, in 1 / world unit
+const vec3 WATER_F0 = vec3(0.02);      // reflectance of water at normal incidence
 
 struct Footprint
 {
@@ -55,7 +61,6 @@ out vec4 f_color;
 // Texture Buffer Object
 uniform usamplerBuffer u_info_triangles;
 uniform samplerBuffer u_info_vertices;
-uniform samplerBuffer u_vertices_normal;
 uniform usamplerBuffer u_triangle_uvs;
 uniform samplerBuffer u_corrected_uvs;
 uniform samplerBuffer u_scaling_tile;
@@ -96,7 +101,62 @@ float GeometrySmith(vec3 N, vec3 V, vec3 L, float k)
 
 vec3 fresnelSchlick(float cosTheta, vec3 F0)
 {
-  return F0 + (1.0 - F0) * pow(1.0 - cosTheta, 5.0);
+  return F0 + (1.0 - F0) * pow(max(1.0 - cosTheta, 0.0), 5.0);
+}
+
+////////////////////////////////////// Water: thickness and environment //////////////////////////////////////
+
+bool isOrthographic()
+{
+  return u_projection_matrix[3][3] == 1.0;
+}
+
+// Distance from the camera to the fragment, along the view ray
+float distanceAlongRay()
+{
+  return isOrthographic() ? -v_frag_position.z : length(v_frag_position);
+}
+
+// Beer-Lambert law: part of the light that is absorbed along the view ray inside the mesh
+float waterAlpha()
+{
+  vec2 thickness = texelFetch(u_thickness_texture, ivec2(gl_FragCoord.xy), 0).rg;
+  // More entries than exits: the mesh is open (a plane for example), the water has no bottom
+  if (thickness.g < -0.5) return 1.0;
+  return 1.0 - exp(-u_absorption * max(thickness.r, 0.0));
+}
+
+// Used when no environment map is loaded
+vec3 proceduralSky(vec3 direction)
+{
+  vec3 sky = mix(vec3(0.75, 0.85, 0.95), vec3(0.15, 0.35, 0.70), sqrt(max(direction.y, 0.0)));
+  vec3 ground = vec3(0.20, 0.22, 0.24);
+  return mix(ground, sky, smoothstep(-0.05, 0.05, direction.y));
+}
+
+// direction: world space, cone: angular radius (in radians) of the directions to average
+vec3 environment(vec3 direction, float cone)
+{
+  if (!u_has_environment_map) return proceduralSky(direction);
+  vec2 uv = vec2(atan(direction.z, direction.x) / (2.0 * PI) + 0.5, acos(clamp(direction.y, -1.0, 1.0)) / PI);
+  float texels = 2.0 * cone * float(textureSize(u_environment_map, 0).x) / (2.0 * PI);
+  return textureLod(u_environment_map, uv, log2(max(texels, 1.0))).rgb;
+}
+
+vec3 viewToWorldDirection(vec3 direction)
+{
+  return normalize(transpose(mat3(u_view_matrix)) * direction);
+}
+
+vec3 backgroundColor()
+{
+  vec3 direction = vec3(0.0, 0.0, -1.0);
+  if (!isOrthographic())
+  {
+    vec2 ndc = 2.0 * gl_FragCoord.xy / vec2(textureSize(u_thickness_texture, 0)) - 1.0;
+    direction.xy = ndc / vec2(u_projection_matrix[0][0], u_projection_matrix[1][1]);
+  }
+  return environment(viewToWorldDirection(direction), 0.0);
 }
 
 ////////////////////////////////////// Mix Max /////////////////////////////////////////////
@@ -232,16 +292,6 @@ mat2 rotate(float theta)
   return mat2(cos(theta), sin(theta), -sin(theta), cos(theta));
 }
 
-float pointInTriangleBary(vec3 P, vec3 A, vec3 B, vec3 C)
-{
-  vec3 bary = vec3(getBarycentric(P, A, B, C));
-  float eps = 1e-6;
-
-  if (bary.x >= -eps && bary.y >= -eps && bary.z >= -eps)
-    return 1.0;
-  return 0.0;
-}
-
 vec3 idColor(uint id)
 {
   return fract(
@@ -303,10 +353,8 @@ TriangleUVs loadTriangleUVs(int id_triangle)
   return t;
 }
 
-// Continuous UVs computed from the local face distortions.
 vec2 loadCorrectedUV(int id_triangle, int p, vec3 bary)
 {
-  // Each face stores 3 patches x 3 corners; interpolate the selected patch's corner UVs at this fragment.
   int base = id_triangle * 9 + p * 3;
   vec2 uv0 = texelFetch(u_corrected_uvs, base + 0).xy;
   vec2 uv1 = texelFetch(u_corrected_uvs, base + 1).xy;
@@ -317,6 +365,18 @@ vec2 loadCorrectedUV(int id_triangle, int p, vec3 bary)
 //////////////////////////////////////////////// Main //////////////////////////////////////////////////////////////
 void main() {
 
+  if (u_pass == PASS_BACKGROUND)
+  {
+    f_color = vec4(backgroundColor(), 1.0);
+    return;
+  }
+  if (u_pass == PASS_THICKNESS)
+  {
+    // These values are added for all the fragments of the pixel: exits (back faces) - entries (front faces)
+    float side = gl_FrontFacing ? -1.0 : 1.0;
+    f_color = vec4(side * distanceAlongRay(), side, 0.0, 0.0);
+    return;
+  }
 
   vec3 N = normalize(cross(dFdx(v_frag_position), dFdy(v_frag_position)));
   if(u_normal_interpolated)
@@ -445,6 +505,8 @@ void main() {
 
   //TODO fix perf with high texture scaling
   vec4 result;
+  float alpha = 1.0;
+  vec2 G_l = vec2(0);
   if (u_blending_mode == 1)
   {
     mixmaxdata M;
@@ -498,45 +560,51 @@ void main() {
   }
   else
   {
-    FragmentUV fragmentUV;
+    OceanUV fragmentUV;
     for (int i = 0; i < 3; ++i) {
       fragmentUV.samples[i] = triangleUVs.samples[i];
-      fragmentUV.uvs[i] = uv_sample[i];
+      fragmentUV.uvs[i] = uv_sample[i] * u_scale_tex_coords; // same scale as loadOceanVertexUV
       fragmentUV.distance_to_boundary[i] = distance_sample[i];
     }
-    vec3 ocean_normal = normalize((u_view_matrix * vec4(vertex_normal, 0.0)).xyz);
-    vec3 view_edge_ref = (u_view_matrix * vec4(edge_ref, 0.0)).xyz;
-    mat3 ocean_tbn = compute_TBN(ocean_normal, view_edge_ref);
-    vec3 slopeSigma = oceanSlopeSigma(
+    // Same frame as in the vertex shader
+    vec3 ocean_normal = normalize(vertex_normal);
+    vec3 ocean_tangent = edge_ref - ocean_normal * dot(edge_ref, ocean_normal);
+    ocean_tangent /= max(length(ocean_tangent), 0.000001);
+    vec3 ocean_bitangent = cross(ocean_normal, ocean_tangent);
+    OceanResult ocean_result = ocean(
       fragmentUV,
+      ocean_tangent,
+      ocean_bitangent,
+      ocean_normal,
       exp2(u_footprint_scale - 1.0),
-      u_ocean_time
+      u_ocean_time,
+      true
     );
+    G_l = ocean_result.G;
     vec3 albedo = vec3(0.0, 0.098, 0.161);
-    mat3 godot_tbn = mat3(ocean_tbn[0], ocean_tbn[2], ocean_tbn[1]);
-    vec3 local_ocean_normal = normalize(vec3(slopeSigma.x, 1.0, -slopeSigma.y));
-    vec3 mixmax_normal = normalize(godot_tbn * local_ocean_normal);
-    float roughness = 0.1 + slopeSigma.z;
+    vec3 wave_normal = ocean_normal - ocean_result.slope.x * ocean_tangent - ocean_result.slope.y * ocean_bitangent;
+    vec3 tbn_normal = normalize((u_view_matrix * vec4(wave_normal, 0.0)).xyz);
+    float roughness = 0.1 + ocean_result.sigma;
 
     // We work in camera space
     vec3 lightColor = vec3(1.);
     vec3 P = v_frag_position;
     vec3 V = normalize(-P);
     vec3 H = normalize(V + L);
-    float NdotV = max(dot(mixmax_normal, V), 0.0);
-    float NdotL = max(dot(mixmax_normal, L), 0.0);
+    float NdotV = max(dot(tbn_normal, V), 0.0);
+    float NdotL = max(dot(tbn_normal, L), 0.0);
 
     // Micro-facets distribution
     float a = max(roughness, 0.045);
     a = a * a;
-    float D = DistributionGGX(mixmax_normal, H, a);
+    float D = DistributionGGX(tbn_normal, H, a);
 
     // Self shadowing approximation
     float k = (roughness + 1.0);
     k = (k * k) / 8.0;
 
-    float G = GeometrySmith(mixmax_normal, V, L, k);
-    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), vec3(0.04));
+    float G = GeometrySmith(tbn_normal, V, L, k);
+    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), WATER_F0);
 
     // Specular reflection Cook-Torrance
     vec3 numerator = D * G * F;
@@ -548,11 +616,20 @@ void main() {
 
     vec3 diffuse = kD * albedo / PI;
 
-    vec3 Lo = (diffuse + specular) * lightColor * NdotL * 2.5;
-    // TODO replace by cube map
-    vec3 ambiant = u_ambiant_color.rgb;
+    // Color of the water itself, visible where the light is absorbed
+    vec3 water_color = u_ambiant_color.rgb + diffuse * lightColor * NdotL * 2.5;
+    alpha = waterAlpha();
 
-    result = vec4(ambiant + Lo, 1.);
+    // Reflection of the environment
+    vec3 view_dir = isOrthographic() ? vec3(0.0, 0.0, 1.0) : V;
+    vec3 reflected = viewToWorldDirection(reflect(-view_dir, tbn_normal));
+    float cone = max(2.0 * a, 0.5 * max(length(dFdx(reflected)), length(dFdy(reflected))));
+    float fresnel = fresnelSchlick(max(dot(tbn_normal, view_dir), 0.0), WATER_F0).r;
+    vec3 reflection = fresnel * environment(reflected, cone) + specular * lightColor * NdotL * 2.5;
+
+    // Premultiplied alpha: what is behind the mesh is multiplied by (1 - fresnel) * (1 - alpha)
+    result = vec4(reflection + (1.0 - fresnel) * alpha * water_color, 1.0 - (1.0 - fresnel) * (1.0 - alpha));
+    // result = vec4(ocean_result.slope,0,1);
   }
 
   switch (u_visu_option)
@@ -599,7 +676,12 @@ void main() {
     f_color = vec4(interpolated_rotation, 1);
     break;
     case 10:
-    f_color = vec4(debug_vs,1);
+    // f_color = vec4(debug_vs,1);
+    f_color = vec4(debug_vs,1); 
+    break;
+    // Absorption along the view ray
+    case 11:
+    f_color = vec4(vec3(alpha), 1);
     break;
   }
 }

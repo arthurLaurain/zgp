@@ -2279,7 +2279,6 @@ pub const ParameterizationData = struct {
             };
             for (triangle_vertices, 0..) |vertex, corner| {
                 var vertex_uv = pd.vertex_uvs.value(vertex);
-
                 vertex_uv.samples = triangle_uvs.samples;
                 for (0..3) |patch| {
                     vertex_uv.uvs[patch] = triangle_uvs.uvs[patch][corner];
